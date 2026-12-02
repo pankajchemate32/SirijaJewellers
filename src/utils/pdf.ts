@@ -2,6 +2,27 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { InvoiceFormat, Payment, Sale, SaleItem, ShopSettings } from '../types/database';
 import { formatDateDisplay } from './format';
+import type { PdfImage } from './image';
+
+/** Bill line id -> small JPEG of the item photo. Lines without a photo are simply left out. */
+export type InvoicePdfPhotos = Map<string, PdfImage>;
+
+/** Draws an image inside a box, keeping its shape, centred. */
+function drawFitted(doc: jsPDF, img: PdfImage, x: number, y: number, boxW: number, boxH: number): void {
+  try {
+    const ratio = Math.min(boxW / img.width, boxH / img.height);
+    const w = img.width * ratio;
+    const h = img.height * ratio;
+    const ix = x + (boxW - w) / 2;
+    const iy = y + (boxH - h) / 2;
+    doc.addImage(img.dataUrl, 'JPEG', ix, iy, w, h, undefined, 'FAST');
+    doc.setDrawColor(228, 228, 231);
+    doc.setLineWidth(0.2);
+    doc.rect(ix, iy, w, h);
+  } catch (err) {
+    console.warn('Could not draw item photo in PDF', err);
+  }
+}
 
 function fmtRs(val: number): string {
   return `Rs. ${Number(val || 0).toLocaleString('en-IN', {
@@ -15,12 +36,17 @@ export function generateInvoicePdf(
   items: SaleItem[],
   payments: Payment[],
   shop: ShopSettings,
-  format: InvoiceFormat
+  format: InvoiceFormat,
+  photos: InvoicePdfPhotos = new Map()
 ): void {
   if (format === 'THERMAL') {
-    generateThermalInvoicePdf(sale, items, payments, shop);
+    generateThermalInvoicePdf(sale, items, payments, shop, photos);
     return;
   }
+  // A photo column is added only when at least one line has a photo, so bills
+  // without photos look exactly as before.
+  const withPhotos = items.some((i) => photos.has(i.id));
+  const PHOTO_SIZE = 15; // mm
 
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
@@ -105,6 +131,7 @@ export function generateInvoicePdf(
     head: [
       [
         '#',
+        ...(withPhotos ? ['Photo'] : []),
         'Product & Cert/Serial No.',
         'HSN',
         'Wt (gm)',
@@ -118,6 +145,7 @@ export function generateInvoicePdf(
     ],
     body: items.map((item, i) => [
       String(i + 1),
+      ...(withPhotos ? [''] : []),
       `${item.product_name}\n${item.metal} ${item.purity} | Cert: ${item.serial_number}`,
       item.hsn_code,
       item.weight_grams.toFixed(item.weight_grams % 1 === 0 ? 1 : 3),
@@ -141,16 +169,38 @@ export function generateInvoicePdf(
       textColor: [39, 39, 42],
       lineColor: [235, 235, 238],
     },
-    columnStyles: {
-      0: { cellWidth: 7 },
-      1: { cellWidth: 52 },
-      3: { halign: 'right' },
-      4: { halign: 'right' },
-      5: { halign: 'right' },
-      6: { halign: 'right' },
-      7: { halign: 'right' },
-      8: { halign: 'right' },
-      9: { halign: 'right', fontStyle: 'bold' },
+    columnStyles: withPhotos
+      ? {
+          0: { cellWidth: 7 },
+          1: { cellWidth: PHOTO_SIZE + 3, minCellHeight: PHOTO_SIZE + 3 },
+          2: { cellWidth: 44 },
+          4: { halign: 'right' },
+          5: { halign: 'right' },
+          6: { halign: 'right' },
+          7: { halign: 'right' },
+          8: { halign: 'right' },
+          9: { halign: 'right' },
+          10: { halign: 'right', fontStyle: 'bold' },
+        }
+      : {
+          0: { cellWidth: 7 },
+          1: { cellWidth: 52 },
+          3: { halign: 'right' },
+          4: { halign: 'right' },
+          5: { halign: 'right' },
+          6: { halign: 'right' },
+          7: { halign: 'right' },
+          8: { halign: 'right' },
+          9: { halign: 'right', fontStyle: 'bold' },
+        },
+    styles: withPhotos ? { valign: 'middle' } : undefined,
+    didDrawCell: (data) => {
+      if (!withPhotos || data.section !== 'body' || data.column.index !== 1) return;
+      const item = items[data.row.index];
+      const img = item ? photos.get(item.id) : undefined;
+      if (!img) return;
+      const pad = 1.5;
+      drawFitted(doc, img, data.cell.x + pad, data.cell.y + pad, data.cell.width - pad * 2, data.cell.height - pad * 2);
     },
     margin: { left: 14, right: 14 },
   });
@@ -233,9 +283,12 @@ function generateThermalInvoicePdf(
   sale: Sale,
   items: SaleItem[],
   payments: Payment[],
-  shop: ShopSettings
+  shop: ShopSettings,
+  photos: InvoicePdfPhotos = new Map()
 ): void {
-  const heightMm = Math.max(150, 115 + items.length * 18 + payments.length * 6);
+  const THERMAL_PHOTO = 12; // mm
+  const photoCount = items.filter((i) => photos.has(i.id)).length;
+  const heightMm = Math.max(150, 115 + items.length * 18 + photoCount * 4 + payments.length * 6);
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [80, heightMm] });
   const center = 40;
   let y = 8;
@@ -285,19 +338,26 @@ function generateThermalInvoicePdf(
   y += 4;
 
   items.forEach((item) => {
+    const img = photos.get(item.id);
+    const startY = y;
+    const textX = img ? 5 + THERMAL_PHOTO + 2 : 5;
+    if (img) drawFitted(doc, img, 5, startY - 2.6, THERMAL_PHOTO, THERMAL_PHOTO);
+
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.5);
-    const titleLines = doc.splitTextToSize(item.product_name, 70);
-    doc.text(titleLines, 5, y);
+    const titleLines = doc.splitTextToSize(item.product_name, 75 - textX);
+    doc.text(titleLines, textX, y);
     y += titleLines.length * 3.5;
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7);
-    doc.text(`Cert: ${item.serial_number}  (${item.weight_grams}g ${item.purity})`, 5, y);
-    y += 3.5;
-    doc.text(`Rate ${item.rate_per_gram}/g + Mk ${item.making_charges}`, 5, y);
+    const certLines = doc.splitTextToSize(`Cert: ${item.serial_number}  (${item.weight_grams}g ${item.purity})`, 75 - textX);
+    doc.text(certLines, textX, y);
+    y += certLines.length * 3.5;
+    doc.text(`Rate ${item.rate_per_gram}/g + Mk ${item.making_charges}`, textX, y);
     doc.text(fmtRs(item.line_total), 75, y, { align: 'right' });
     y += 4.5;
+    if (img) y = Math.max(y, startY - 2.6 + THERMAL_PHOTO + 2);
   });
 
   doc.line(4, y, 76, y);

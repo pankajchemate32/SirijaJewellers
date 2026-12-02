@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Database, Download, Lock, Plus, RotateCcw, Save, Upload } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { usePhotos } from '../context/PhotoContext';
 import { useStore } from '../context/StoreContext';
 import { InvoiceFormat, MetalType, PaymentMode, TaxMode, UserRole } from '../types/database';
 import { formatDateTimeDisplay, formatINR } from '../utils/format';
@@ -21,6 +22,7 @@ export const SettingsPage: React.FC = () => {
     isCloudMode,
     notify,
   } = useStore();
+  const { exportAllPhotos } = usePhotos();
 
   const isOwner = currentUser?.role === 'owner';
 
@@ -123,15 +125,20 @@ export const SettingsPage: React.FC = () => {
     setNewUserPin('');
   };
 
-  const handleExportBackup = () => {
-    const blob = new Blob([JSON.stringify(db, null, 2)], { type: 'application/json' });
+  const handleExportBackup = async () => {
+    // Item photos are stored separately from the tables; include them so a restore brings them back.
+    const itemPhotos = await exportAllPhotos();
+    const blob = new Blob([JSON.stringify({ ...db, item_photos: itemPhotos }, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `SirijaJewellers_Backup_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    notify('success', 'Downloaded JSON backup of all 14 tables.');
+    notify(
+      'success',
+      `Downloaded JSON backup of all 14 tables${itemPhotos.length ? ` and ${itemPhotos.length} item photo(s)` : ''}.`
+    );
   };
 
   return (
