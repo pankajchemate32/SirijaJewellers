@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Layout } from './components/Layout';
 import { LoginScreen } from './components/LoginScreen';
+import { PhotoProvider } from './context/PhotoContext';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { CustomersPage } from './pages/CustomersPage';
 import { DashboardPage } from './pages/DashboardPage';
@@ -37,7 +38,9 @@ const AppShell: React.FC = () => {
 export default function App() {
   return (
     <StoreProvider>
-      <AppShell />
+      <PhotoProvider>
+        <AppShell />
+      </PhotoProvider>
     </StoreProvider>
   );
 }

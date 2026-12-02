@@ -9,8 +9,11 @@ import {
   Upload,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { describeCompressed, ItemPhotoThumb, PhotoManagerModal, PhotoPicker } from '../components/ItemPhoto';
+import { useItemPhoto, usePhotos } from '../context/PhotoContext';
 import { MmtcImportResult, useStore } from '../context/StoreContext';
-import { MetalType, Product, ProductType, StockStatus } from '../types/database';
+import { MetalType, PhotoOwnerType, Product, ProductType, StockStatus } from '../types/database';
+import { CompressedImage } from '../utils/image';
 import {
   downloadMmtcTemplate,
   downloadProductTemplate,
@@ -39,7 +42,9 @@ export const InventoryPage: React.FC = () => {
     importProducts,
     adjustStockStatus,
     notify,
+    waitForSave,
   } = useStore();
+  const { saveCompressed, removePhoto } = usePhotos();
   const [productImport, setProductImport] = useState<ParsedProductRow[] | null>(null);
 
   const [activeTab, setActiveTab] = useState<InventoryTab>('units');
@@ -66,6 +71,19 @@ export const InventoryPage: React.FC = () => {
   const [pActive, setPActive] = useState(true);
   const [productError, setProductError] = useState('');
   const [productSearch, setProductSearch] = useState('');
+  // Item photo in the product form (saved together with the product)
+  const [pPhoto, setPPhoto] = useState<CompressedImage | null>(null);
+  const [pPhotoRemoved, setPPhotoRemoved] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const editingProductPhoto = useItemPhoto(null, showProductForm ? editingProductId : null);
+  // Photo of an existing stock unit / product, managed in a pop-up
+  const [photoTarget, setPhotoTarget] = useState<{
+    ownerType: PhotoOwnerType;
+    ownerId: string;
+    title: string;
+    subtitle: string;
+    fallbackNote?: string;
+  } | null>(null);
 
   // MMTC Import State
   const [importSupplierId, setImportSupplierId] = useState<string>(
@@ -199,6 +217,8 @@ export const InventoryPage: React.FC = () => {
     setPDesc('');
     setPActive(true);
     setProductError('');
+    setPPhoto(null);
+    setPPhotoRemoved(false);
     setShowProductForm(true);
   };
 
@@ -214,11 +234,14 @@ export const InventoryPage: React.FC = () => {
     setPDesc(p.description);
     setPActive(p.active);
     setProductError('');
+    setPPhoto(null);
+    setPPhotoRemoved(false);
     setShowProductForm(true);
   };
 
-  const handleSaveProduct = (e: React.FormEvent) => {
+  const handleSaveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingProduct) return;
     setProductError('');
     const res = saveProduct({
       id: editingProductId,
@@ -235,6 +258,22 @@ export const InventoryPage: React.FC = () => {
     if (!res.ok) {
       setProductError(res.error || 'Could not save product.');
       return;
+    }
+    const savedId = res.product?.id;
+    if (savedId && (pPhoto || (pPhotoRemoved && editingProductPhoto))) {
+      // The photo is stored separately and linked by the product id, so the
+      // product row must be saved first (instant in Local Mode).
+      setSavingProduct(true);
+      try {
+        const productSaved = await waitForSave();
+        if (!productSaved) throw new Error('The product was not saved, so the photo was not saved either.');
+        if (pPhoto) await saveCompressed('product', savedId, pPhoto);
+        else await removePhoto('product', savedId);
+      } catch (err) {
+        notify('error', `Product saved, but the photo was not: ${(err as Error).message}`);
+      } finally {
+        setSavingProduct(false);
+      }
     }
     setShowProductForm(false);
   };
@@ -437,7 +476,25 @@ export const InventoryPage: React.FC = () => {
                         <td className="px-5 py-3.5 font-mono-num text-xs font-medium text-slate-500">
                           {st.id}
                         </td>
-                        <td className="px-4 py-3.5">
+                        <td className="min-w-[240px] px-4 py-3.5">
+                          <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhotoTarget({
+                                ownerType: 'stock_item',
+                                ownerId: st.id,
+                                title: 'Stock unit photo',
+                                subtitle: `${st.id} · Cert ${st.serial_number} · ${prod?.name || ''}`,
+                                fallbackNote: 'Without its own photo, this unit uses its product photo (if any).',
+                              })
+                            }
+                            title="Add or change photo"
+                            className="shrink-0 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#C88A12]/50"
+                          >
+                            <ItemPhotoThumb stockItemId={st.id} productId={st.product_id} size={36} placeholder zoomable={false} />
+                          </button>
+                          <div className="min-w-0">
                           <div className="font-semibold text-slate-900">{prod?.name || 'Unknown'}</div>
                           <div className="text-xs text-slate-500">
                             <span className="font-mono-num">{prod?.sku_code}</span> ·{' '}
@@ -451,6 +508,8 @@ export const InventoryPage: React.FC = () => {
                               {prod?.metal} {prod?.purity}
                             </span>{' '}
                             · {prod ? formatWeight(prod.weight_grams) : ''}
+                          </div>
+                          </div>
                           </div>
                         </td>
                         <td className="px-4 py-3.5 font-mono-num text-sm font-semibold text-slate-900">
@@ -860,6 +919,29 @@ export const InventoryPage: React.FC = () => {
                 </div>
               </div>
 
+              <div className="rounded-lg border border-slate-200 bg-slate-50/60 p-3.5">
+                <label className="mb-2 block text-xs font-semibold text-slate-700">Item Photo (optional)</label>
+                <PhotoPicker
+                  previewUrl={pPhoto?.dataUrl || (pPhotoRemoved ? null : editingProductPhoto?.data_url || null)}
+                  previewInfo={
+                    pPhoto
+                      ? `New photo, optimised to ${describeCompressed(pPhoto)}. It is saved with the product.`
+                      : editingProductPhoto && !pPhotoRemoved
+                      ? `Saved photo · ${describeCompressed(editingProductPhoto)}. Shown in billing and on bills for every unit of this SKU without its own photo.`
+                      : undefined
+                  }
+                  busy={savingProduct}
+                  onPicked={(img) => {
+                    setPPhoto(img);
+                    setPPhotoRemoved(false);
+                  }}
+                  onRemove={() => {
+                    setPPhoto(null);
+                    setPPhotoRemoved(true);
+                  }}
+                />
+              </div>
+
               {productError && (
                 <p className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-sm text-rose-700">
                   {productError}
@@ -876,9 +958,10 @@ export const InventoryPage: React.FC = () => {
                 </button>
                 <button
                   type="submit"
-                  className="rounded-lg bg-[#C88A12] px-5 py-2 text-sm font-semibold text-white hover:bg-[#AE750B]"
+                  disabled={savingProduct}
+                  className="rounded-lg bg-[#C88A12] px-5 py-2 text-sm font-semibold text-white hover:bg-[#AE750B] disabled:opacity-60"
                 >
-                  Save Product
+                  {savingProduct ? 'Saving…' : 'Save Product'}
                 </button>
               </div>
             </form>
@@ -908,13 +991,33 @@ export const InventoryPage: React.FC = () => {
                       <td className="px-5 py-3.5 font-mono-num text-xs font-semibold text-slate-900">
                         {p.sku_code}
                       </td>
-                      <td className="px-4 py-3.5">
-                        <div className="font-semibold text-slate-900">{p.name}</div>
-                        {p.description && (
-                          <div className="max-w-lg truncate text-xs text-slate-500">
-                            {p.description}
+                      <td className="min-w-[260px] px-4 py-3.5">
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPhotoTarget({
+                                ownerType: 'product',
+                                ownerId: p.id,
+                                title: 'Product photo',
+                                subtitle: `${p.sku_code} · ${p.name}`,
+                                fallbackNote: 'Used for every unit of this SKU that has no photo of its own.',
+                              })
+                            }
+                            title="Add or change photo"
+                            className="shrink-0 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#C88A12]/50"
+                          >
+                            <ItemPhotoThumb productId={p.id} size={36} placeholder zoomable={false} />
+                          </button>
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900">{p.name}</div>
+                            {p.description && (
+                              <div className="max-w-lg truncate text-xs text-slate-500">
+                                {p.description}
+                              </div>
+                            )}
                           </div>
-                        )}
+                        </div>
                       </td>
                       <td className="px-4 py-3.5 text-sm">
                         <span
@@ -1228,6 +1331,17 @@ export const InventoryPage: React.FC = () => {
       )}
 
       {/* Controlled Stock Adjustment Dialog */}
+      {photoTarget && (
+        <PhotoManagerModal
+          ownerType={photoTarget.ownerType}
+          ownerId={photoTarget.ownerId}
+          title={photoTarget.title}
+          subtitle={photoTarget.subtitle}
+          fallbackNote={photoTarget.fallbackNote}
+          onClose={() => setPhotoTarget(null)}
+        />
+      )}
+
       <ConfirmDialog
         open={Boolean(adjustingStockId)}
         title={`Update Stock Status to ${adjustTargetStatus}`}

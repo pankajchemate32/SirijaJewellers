@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { Check, Copy, Download, MessageCircle, Printer } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Check, Copy, Download, Loader2, MessageCircle, Printer } from 'lucide-react';
+import { useLinePhotos } from '../context/PhotoContext';
 import { InvoiceFormat, Payment, Sale, SaleItem, ShopSettings } from '../types/database';
 import {
   buildWhatsAppInvoiceText,
@@ -7,7 +8,8 @@ import {
   formatDateDisplay,
   formatINR,
 } from '../utils/format';
-import { generateInvoicePdf } from '../utils/pdf';
+import { generateInvoicePdf, InvoicePdfPhotos } from '../utils/pdf';
+import { toPdfImage } from '../utils/image';
 
 interface InvoicePreviewProps {
   sale: Sale;
@@ -26,6 +28,33 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
 }) => {
   const [format, setFormat] = useState<InvoiceFormat>(defaultFormat || shop.invoice_format || 'A4');
   const [copied, setCopied] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+
+  // Each bill line shows its certificate's photo (or its product's photo). Lines without a photo show none.
+  const photoLines = useMemo(
+    () => items.map((i) => ({ lineId: i.id, stockItemId: i.stock_item_id, productId: i.product_id })),
+    [items]
+  );
+  const linePhotos = useLinePhotos(photoLines);
+
+  const handleDownloadPdf = async () => {
+    setPdfBusy(true);
+    try {
+      const pdfPhotos: InvoicePdfPhotos = new Map();
+      await Promise.all(
+        Array.from(linePhotos.entries()).map(async ([lineId, photo]) => {
+          try {
+            pdfPhotos.set(lineId, await toPdfImage(photo.data_url));
+          } catch (err) {
+            console.warn('Photo left out of PDF', lineId, err);
+          }
+        })
+      );
+      generateInvoicePdf(sale, items, payments, shop, format, pdfPhotos);
+    } finally {
+      setPdfBusy(false);
+    }
+  };
 
   const handleCopyWhatsApp = async () => {
     try {
@@ -71,10 +100,11 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => generateInvoicePdf(sale, items, payments, shop, format)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#9A6B1C] px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-[#825814] whitespace-nowrap"
+            onClick={handleDownloadPdf}
+            disabled={pdfBusy}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#9A6B1C] px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-[#825814] whitespace-nowrap disabled:opacity-60"
           >
-            <Download className="h-4 w-4" />
+            {pdfBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
             <span>Download {format === 'A4' ? 'A4 PDF' : 'Thermal PDF'}</span>
           </button>
           <button
@@ -177,11 +207,22 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
                   <tr key={item.id} className={item.returned ? 'bg-red-50/40 line-through opacity-75' : ''}>
                     <td className="px-3 py-2.5 font-mono-num text-zinc-500">{idx + 1}</td>
                     <td className="px-3 py-2.5">
-                      <div className="font-medium text-zinc-900">{item.product_name}</div>
-                      <div className="mt-0.5 text-[11px] text-zinc-500">
-                        {item.metal} {item.purity} · Cert:{' '}
-                        <span className="font-mono-num text-zinc-700">{item.serial_number}</span>
-                        {item.returned && ' · Returned'}
+                      <div className="flex items-center gap-2.5">
+                        {linePhotos.get(item.id) && (
+                          <img
+                            src={linePhotos.get(item.id)!.data_url}
+                            alt={item.product_name}
+                            className="h-11 w-11 shrink-0 rounded-md border border-[#E7E5E0] bg-white object-cover"
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-medium text-zinc-900">{item.product_name}</div>
+                          <div className="mt-0.5 text-[11px] text-zinc-500">
+                            {item.metal} {item.purity} · Cert:{' '}
+                            <span className="font-mono-num text-zinc-700">{item.serial_number}</span>
+                            {item.returned && ' · Returned'}
+                          </div>
+                        </div>
                       </div>
                     </td>
                     <td className="px-3 py-2.5 font-mono-num text-zinc-600">{item.hsn_code}</td>
@@ -305,7 +346,15 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
           <div className="my-3 border-t border-dashed border-zinc-300" />
           <div className="space-y-2.5">
             {items.map((item) => (
-              <div key={item.id}>
+              <div key={item.id} className="flex gap-2">
+                {linePhotos.get(item.id) && (
+                  <img
+                    src={linePhotos.get(item.id)!.data_url}
+                    alt={item.product_name}
+                    className="mt-0.5 h-10 w-10 shrink-0 rounded border border-zinc-200 object-cover"
+                  />
+                )}
+                <div className="min-w-0 flex-1">
                 <div className="font-semibold">{item.product_name}</div>
                 <div className="text-[11px] text-zinc-600">
                   Cert: {item.serial_number} ({item.weight_grams}g {item.purity})
@@ -315,6 +364,7 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
                     {item.rate_per_gram}/g + Mk {item.making_charges}
                   </span>
                   <span className="font-semibold">{formatINR(item.line_total)}</span>
+                </div>
                 </div>
               </div>
             ))}

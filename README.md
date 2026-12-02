@@ -41,6 +41,22 @@ only and sample data is loaded. Sample logins:
 Moving from Local Mode: **Settings → Download Backup** in Local Mode, then
 **Settings → Restore Backup** after signing in to Online Mode.
 
+## Item photos
+
+- **Add a photo**: Inventory → Product Master → Add / Edit SKU → *Item Photo* (Upload or
+  Take photo). For one particular coin/bar, click the photo box next to it in
+  Inventory → Serial Stock Units. Photos are optional.
+- A stock unit's own photo is used first; otherwise its product (SKU) photo is used.
+- Every photo is resized in the browser (longest side 640 px) and saved as a compressed
+  WebP (JPEG on older browsers), usually 10–60 KB. Originals are never stored.
+- Billing shows the photo when an item / serial is chosen or scanned, and next to each
+  bill line. Bills (screen, print, A4 PDF and thermal PDF) include the photo; lines
+  without a photo print exactly as before.
+- Storage: Online Mode uses the `item_photos` table (loaded only when needed, not with
+  the rest of the data). Local Mode uses the browser's IndexedDB. Backups include photos.
+- **Existing Supabase projects**: run `supabase/migrations/2026-12-02_item_photos.sql`
+  once in the SQL Editor. New projects get it from `supabase/schema.sql`.
+
 ## Build for hosting
 
 ```bash
@@ -74,8 +90,13 @@ Environment Variables, then redeploy. Without them the app runs in Local Mode.
 src/context/StoreContext.tsx   all business actions (sale, purchase, return…)
 src/lib/cloud.ts               Supabase connection, load and save
 src/lib/changeset.ts           works out which rows changed after an action
+src/lib/photos.ts              item photo storage (Supabase table / browser IndexedDB)
+src/context/PhotoContext.tsx   loads, caches and saves item photos
+src/components/ItemPhoto.tsx   photo upload / camera / thumbnails
+src/utils/image.ts             photo resize + compression, PDF image conversion
 src/pages/                     the 8 screens
 src/utils/excel.ts             MMTC stock import, product import, Excel export
 src/utils/pdf.ts               A4 and thermal invoice PDFs, report PDFs
 supabase/schema.sql            tables, rules, security (run once in Supabase)
+supabase/migrations/           upgrades for existing databases
 ```

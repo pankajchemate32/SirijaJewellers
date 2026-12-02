@@ -297,3 +297,28 @@ export type NavSection =
   | 'suppliers'
   | 'reports'
   | 'settings';
+
+/**
+ * Item photos are kept OUTSIDE DatabaseState on purpose: they are loaded on
+ * demand (one small compressed image at a time), so the main data load and the
+ * Local Mode browser storage stay small.
+ *
+ * A photo belongs either to a product (catalogue item / SKU, shared by every
+ * coin of that SKU) or to one stock unit (a single certificate / serial no.).
+ * When both exist, the stock unit's own photo wins.
+ */
+export type PhotoOwnerType = 'product' | 'stock_item';
+
+export interface ItemPhoto {
+  id: string; // `${owner_type}:${owner_id}`
+  owner_type: PhotoOwnerType;
+  owner_id: string;
+  data_url: string; // compressed WebP (or JPEG fallback), base64 data URL
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}

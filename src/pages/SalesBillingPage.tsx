@@ -13,6 +13,8 @@ import {
   X,
 } from 'lucide-react';
 import { InvoicePreview } from '../components/InvoicePreview';
+import { ItemPhotoThumb, PhotoThumb } from '../components/ItemPhoto';
+import { useItemPhoto } from '../context/PhotoContext';
 import { useStore } from '../context/StoreContext';
 import { Payment, PaymentMode, ReturnResolution, Sale, SaleItem, TaxMode } from '../types/database';
 import {
@@ -205,6 +207,9 @@ export const SalesBillingPage: React.FC = () => {
   }, [db.products, availableUnitsByProduct, categoryFilter, weightFilter, productQuery]);
 
   const selectedProduct = selectedProductId ? productById.get(selectedProductId) || null : null;
+  // Photo of the chosen certificate (or of the item when that unit has no own photo).
+  const selectedUnit = selectedSerialStockId ? availableStock.find((s) => s.id === selectedSerialStockId) || null : null;
+  const selectedPhoto = useItemPhoto(selectedSerialStockId || null, selectedProductId || null);
   const selectedProductUnits = useMemo(
     () => (selectedProductId ? availableUnitsByProduct.get(selectedProductId) || [] : []),
     [selectedProductId, availableUnitsByProduct]
@@ -1033,6 +1038,32 @@ export const SalesBillingPage: React.FC = () => {
                     </div>
                   </div>
 
+                  {/* Selected item photo (shown only when the item has a photo) */}
+                  {selectedProduct && selectedPhoto && (
+                    <div className="flex items-center gap-3 rounded-lg border border-amber-100 bg-amber-50/40 px-3 py-2.5">
+                      <PhotoThumb
+                        photo={selectedPhoto}
+                        size={64}
+                        title={`${selectedProduct.name}${selectedUnit ? ` · Cert ${selectedUnit.serial_number}` : ''}`}
+                      />
+                      <div className="min-w-0 text-xs text-slate-600">
+                        <div className="truncate text-sm font-semibold text-slate-900">{selectedProduct.name}</div>
+                        <div className="mt-0.5">
+                          {selectedUnit ? (
+                            <>
+                              Cert: <span className="font-mono-num font-semibold text-slate-800">{selectedUnit.serial_number}</span>
+                            </>
+                          ) : (
+                            <span className="font-mono-num">{selectedProduct.sku_code}</span>
+                          )}
+                          {' · '}
+                          {formatWeight(selectedProduct.weight_grams)} · {selectedProduct.metal} {selectedProduct.purity}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">Tap the photo to enlarge</div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Secondary Quick-Scan Bar */}
                   <form
                     onSubmit={handleQuickScanSubmit}
@@ -1063,13 +1094,16 @@ export const SalesBillingPage: React.FC = () => {
                                   addStockToCart(st.id);
                                   setQuickScanInput('');
                                 }}
-                                className="flex w-full items-center justify-between px-4 py-2.5 text-left text-sm hover:bg-amber-50/70"
+                                className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left text-sm hover:bg-amber-50/70"
                               >
-                                <span>
+                                <span className="flex min-w-0 items-center gap-2.5">
+                                  <ItemPhotoThumb stockItemId={st.id} productId={st.product_id} size={32} zoomable={false} />
+                                  <span className="truncate">
                                   <strong className="font-mono-num text-slate-900">
                                     {st.serial_number}
                                   </strong>{' '}
                                   · {prod.name} ({prod.weight_grams}g)
+                                  </span>
                                 </span>
                                 <span className="font-semibold text-[#B4780C]">+ Add</span>
                               </button>
@@ -1137,7 +1171,15 @@ export const SalesBillingPage: React.FC = () => {
                             const calc = totals.lineMap.get(line.stock_item_id);
                             return (
                               <tr key={line.stock_item_id} className="hover:bg-amber-50/30">
-                                <td className="px-4 py-3">
+                                <td className="min-w-[240px] px-4 py-3">
+                                  <div className="flex items-center gap-3">
+                                  <ItemPhotoThumb
+                                    stockItemId={line.stock_item_id}
+                                    productId={line.product_id}
+                                    size={44}
+                                    title={`${line.product_name} · Cert ${line.serial_number}`}
+                                  />
+                                  <div className="min-w-0">
                                   <div className="font-semibold text-slate-900">
                                     {line.product_name}
                                   </div>
@@ -1155,6 +1197,8 @@ export const SalesBillingPage: React.FC = () => {
                                     <span className="font-mono-num font-semibold text-slate-800">
                                       {line.serial_number}
                                     </span>
+                                  </div>
+                                  </div>
                                   </div>
                                 </td>
                                 <td className="px-3 py-3 text-right font-mono-num font-medium text-slate-800">

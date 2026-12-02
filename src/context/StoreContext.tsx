@@ -2,6 +2,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { createEmptyDatabase, createSeedDatabase } from '../data/seedData';
 import { isCloudMode, loadCloudDatabase, pushChanges, supabase } from '../lib/cloud';
 import { ChangeSet, diffDatabase, isEmptyChangeSet } from '../lib/changeset';
+import { announcePhotosChanged, isValidBackupPhoto, photoBackend } from '../lib/photos';
 import {
   Customer,
   DatabaseState,
@@ -586,8 +587,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true };
   };
 
-  /** Replaces all business data with the given dataset (sample data, or a backup file). Owner only. */
-  const loadDataset = (dataset: DatabaseState, label: string) => {
+  /**
+   * Replaces all business data with the given dataset (sample data, or a backup file). Owner only.
+   * Item photos are replaced too: old photos are removed, and photos from a backup file are restored.
+   */
+  const loadDataset = (dataset: DatabaseState, label: string, backupPhotos: unknown = []) => {
+    const photos = Array.isArray(backupPhotos) ? backupPhotos.filter(isValidBackupPhoto) : [];
+    const restorePhotos = async () => {
+      try {
+        if (photos.length) {
+          const n = await photoBackend.restore(photos);
+          if (n < photos.length) notify('error', `${photos.length - n} item photo(s) from the backup could not be restored.`);
+        }
+      } catch (err) {
+        notify('error', `Item photos were not restored: ${(err as Error).message}`);
+      } finally {
+        announcePhotosChanged();
+      }
+    };
     if (currentUser?.role !== 'owner') {
       notify('error', 'Only an Owner can replace shop data.');
       return;
@@ -604,10 +621,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         replaceDb({ ...createEmptyDatabase(), users: keepUsers });
         setDb(() => ({ ...dataset, users: keepUsers }));
         notify('info', `${label} loaded.`);
+        // Photos are linked to products / stock units, so save those first.
+        const before = failCountRef.current;
+        await queueRef.current;
+        if (failCountRef.current === before) await restorePhotos();
+        else announcePhotosChanged();
       })();
       return;
     }
     setDb(() => dataset);
+    // Local Mode: photos live in this browser's IndexedDB; old ones belong to the replaced data.
+    photoBackend
+      .clearAll()
+      .catch((err) => console.warn('Could not clear old photos', err))
+      .then(restorePhotos);
     if (!dataset.users.some((u) => u.id === currentUser.id)) setCurrentUserId(dataset.users.find((u) => u.role === 'owner')?.id ?? null);
     notify('info', `${label} loaded.`);
   };
@@ -620,11 +647,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: false, error: 'This file is not a Sirija Jewellers backup.' };
     }
     const blank = createEmptyDatabase();
-    const merged = { ...blank, ...data } as DatabaseState;
+    // Photos travel in the backup file next to the tables, but are stored separately.
+    const { item_photos: _photos, ...tables } = data as DatabaseState & { item_photos?: unknown };
+    const merged = { ...blank, ...tables } as DatabaseState;
     for (const key of Object.keys(blank) as (keyof DatabaseState)[]) {
       if (Array.isArray(blank[key]) && !Array.isArray(merged[key])) (merged as unknown as Record<string, unknown>)[key] = [];
     }
-    loadDataset(merged, 'Backup');
+    loadDataset(merged, 'Backup', (raw as { item_photos?: unknown }).item_photos);
     return { ok: true };
   };
 
