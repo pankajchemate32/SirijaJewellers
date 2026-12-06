@@ -1,10 +1,27 @@
-export type UserRole = 'owner' | 'staff';
+/** Tenant user roles. The old names 'owner' / 'staff' are read as 'admin' / 'sales'. */
+export type UserRole = 'admin' | 'manager' | 'purchase' | 'sales';
 export type MetalType = 'Gold' | 'Silver';
 export type ProductType = 'Coin' | 'Bar';
 export type StockStatus = 'Available' | 'Sold' | 'Returned' | 'Damaged';
 export type TaxMode = 'CGST_SGST' | 'IGST';
 export type InvoiceFormat = 'A4' | 'THERMAL';
-export type PaymentMode = 'Cash' | 'UPI' | 'Card' | 'Bank Transfer' | 'Other';
+/**
+ * Payment modes. New sales bills use Cash, Pine Labs Machine, Bank Transfer and URD (Old Gold).
+ * UPI / Card / Other stay valid so that older bills and payments still read and report correctly.
+ */
+export type PaymentMode =
+  | 'Cash'
+  | 'Pine Labs Machine'
+  | 'Bank Transfer'
+  | 'URD (Old Gold)'
+  | 'UPI'
+  | 'Card'
+  | 'Other';
+export const URD_MODE: PaymentMode = 'URD (Old Gold)';
+/** Modes offered on a new sales bill / balance collection. */
+export const SALE_PAYMENT_MODES: PaymentMode[] = ['Cash', 'Pine Labs Machine', 'Bank Transfer', 'URD (Old Gold)'];
+/** Modes for paying a supplier or refunding a customer (URD does not apply). */
+export const CASH_BANK_MODES: PaymentMode[] = ['Cash', 'Pine Labs Machine', 'Bank Transfer'];
 export type PaymentStatus = 'paid' | 'partial' | 'unpaid';
 export type SupplierType = 'MMTC' | 'Bullion Wholesaler' | 'Refinery' | 'Other';
 export type PurchaseStatus = 'draft' | 'completed' | 'reversed';
@@ -18,6 +35,16 @@ export type StockMovementType =
   | 'RETURN_RESTOCK'
   | 'RETURN_DAMAGED'
   | 'ADJUSTMENT';
+
+/** A customer of the platform (white-label): one jewellery business with its own data. */
+export interface Tenant {
+  id: string;
+  code: string;
+  name: string;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface User {
   id: string;
@@ -46,6 +73,8 @@ export interface ShopSettings {
   default_gold_making_charge: number;
   default_silver_making_charge: number;
   enabled_payment_modes: PaymentMode[];
+  /** Tenant logo for screens and invoices (small compressed data URL), or ''. */
+  logo_data_url?: string;
   updated_at: string;
 }
 
@@ -147,9 +176,96 @@ export interface StockItem {
   status: StockStatus;
   sale_id: string | null;
   sale_item_id: string | null;
+  /** Store / branch where the unit is now. */
+  store_id: string | null;
   notes: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface Store {
+  id: string;
+  code: string;
+  name: string;
+  address: string;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One move of a stock unit from one store to another (append-only history). */
+export interface StoreTransfer {
+  id: string;
+  stock_item_id: string;
+  serial_number: string;
+  from_store_id: string | null;
+  to_store_id: string;
+  notes: string;
+  moved_by: string;
+  created_at: string;
+}
+
+export type UrdStatus = 'active' | 'cancelled';
+
+/** URD (Unregistered Dealer) bill: old gold bought from / exchanged by a customer. */
+export interface UrdBill {
+  id: string;
+  urd_number: string;
+  customer_id: string;
+  customer_name: string;
+  customer_mobile: string;
+  urd_date: string; // YYYY-MM-DD
+  notes: string;
+  total_amount: number;
+  status: UrdStatus;
+  cancel_reason?: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UrdBillItem {
+  id: string;
+  urd_bill_id: string;
+  description: string;
+  gross_weight: number;
+  net_weight: number;
+  purity: string;
+  rate_per_gram: number;
+  amount: number;
+  created_at: string;
+}
+
+/** How much of a URD bill's value paid a sales bill (append-only). */
+export interface UrdAdjustment {
+  id: string;
+  urd_bill_id: string;
+  sale_id: string;
+  payment_id: string;
+  customer_id: string;
+  amount: number;
+  created_by: string;
+  created_at: string;
+}
+
+/** Supplier-name rule that gives purchase serial numbers a prefix and a running number. */
+export interface SerialPrefixRule {
+  id: string;
+  /** Text the supplier name must contain (case-insensitive). Blank = default rule for every other supplier. */
+  match_text: string;
+  prefix: string;
+  digits: number;
+  priority: number;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Last number used for one prefix. Local Mode only: Online Mode keeps it in the database. */
+export interface SerialCounter {
+  id: string; // = prefix
+  prefix: string;
+  last_value: number;
 }
 
 export interface Customer {
@@ -157,7 +273,10 @@ export interface Customer {
   name: string;
   mobile: string;
   address: string;
+  /** 15-character GSTIN, or ''. */
   gstin: string;
+  /** 10-character PAN, or ''. Filled from the GSTIN when one is given. Missing on customers saved before 2026-12-04. */
+  pan?: string;
   created_at: string;
   updated_at: string;
 }
@@ -170,6 +289,10 @@ export interface Sale {
   customer_name: string;
   customer_mobile: string;
   customer_gstin: string;
+  /** Snapshot of the customer's address on the bill. Missing on bills made before 2026-12-04. */
+  customer_address?: string;
+  /** Snapshot of the customer's PAN on the bill (from their GSTIN, or entered on its own). */
+  customer_pan?: string;
   is_walk_in: boolean;
   tax_mode: TaxMode;
   subtotal: number;
@@ -226,6 +349,8 @@ export interface Payment {
   payment_date: string; // YYYY-MM-DD
   mode: PaymentMode;
   amount: number;
+  /** Pine Labs slip / bank UTR (optional). */
+  reference_no?: string;
   notes: string;
   created_by: string;
   created_at: string;
@@ -283,7 +408,15 @@ export interface DatabaseState {
   payments: Payment[];
   returns: SalesReturn[];
   stock_movements: StockMovement[];
+  stores: Store[];
+  store_transfers: StoreTransfer[];
+  urd_bills: UrdBill[];
+  urd_bill_items: UrdBillItem[];
+  urd_adjustments: UrdAdjustment[];
+  serial_prefix_rules: SerialPrefixRule[];
+  serial_counters: SerialCounter[];
   next_stock_seq: number;
+  next_urd_seq: number;
   next_purchase_seq: number;
   next_return_seq: number;
 }
@@ -292,9 +425,11 @@ export type NavSection =
   | 'dashboard'
   | 'sales'
   | 'purchases'
+  | 'urd'
   | 'inventory'
   | 'customers'
   | 'suppliers'
+  | 'masters'
   | 'reports'
   | 'settings';
 

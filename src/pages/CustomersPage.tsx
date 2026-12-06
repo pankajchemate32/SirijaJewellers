@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, Plus, Search } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import { Customer, PaymentMode } from '../types/database';
-import { formatDateDisplay, formatINR, todayISO } from '../utils/format';
+import { customerUrdBalance } from '../lib/urd';
+import { Customer, PaymentMode, SALE_PAYMENT_MODES, URD_MODE } from '../types/database';
+import { formatDateDisplay, formatINR, parseTaxId, taxIdOf, todayISO } from '../utils/format';
+import { TaxIdHint } from '../components/TaxIdHint';
 
 export const CustomersPage: React.FC = () => {
   const { db, saveCustomer, recordSalePayment } = useStore();
@@ -14,11 +16,13 @@ export const CustomersPage: React.FC = () => {
   const [address, setAddress] = useState('');
   const [gstin, setGstin] = useState('');
   const [formError, setFormError] = useState('');
+  // One "GSTIN / PAN" field: 15 characters = GSTIN, 10 = PAN. Saved to separate gstin / pan columns.
+  const taxInfo = parseTaxId(gstin);
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [payingSaleId, setPayingSaleId] = useState<string | null>(null);
   const [payAmount, setPayAmount] = useState('');
-  const [payMode, setPayMode] = useState<PaymentMode>('UPI');
+  const [payMode, setPayMode] = useState<PaymentMode>('Cash');
 
   const openAdd = () => {
     setEditingId(undefined);
@@ -35,7 +39,7 @@ export const CustomersPage: React.FC = () => {
     setName(c.name);
     setMobile(c.mobile);
     setAddress(c.address);
-    setGstin(c.gstin);
+    setGstin(taxIdOf(c));
     setFormError('');
     setShowForm(true);
   };
@@ -43,7 +47,11 @@ export const CustomersPage: React.FC = () => {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
-    const res = saveCustomer({ id: editingId, name, mobile, address, gstin });
+    if (taxInfo.error) {
+      setFormError(taxInfo.error);
+      return;
+    }
+    const res = saveCustomer({ id: editingId, name, mobile, address, gstin: taxInfo.gstin, pan: taxInfo.pan });
     if (!res.ok) {
       setFormError(res.error || 'Unable to save customer.');
       return;
@@ -59,7 +67,8 @@ export const CustomersPage: React.FC = () => {
         return (
           c.name.toLowerCase().includes(q) ||
           c.mobile.toLowerCase().includes(q) ||
-          c.gstin.toLowerCase().includes(q)
+          c.gstin.toLowerCase().includes(q) ||
+          (c.pan || '').toLowerCase().includes(q)
         );
       })
       .map((c) => {
@@ -67,6 +76,7 @@ export const CustomersPage: React.FC = () => {
         const totalValue = invoices.reduce((sum, s) => sum + s.grand_total, 0);
         const pendingAmount = invoices.reduce((sum, s) => sum + s.balance_due, 0);
         return {
+          urdBalance: customerUrdBalance(c.id, db.urd_bills, db.urd_adjustments),
           customer: c,
           invoices,
           purchaseCount: invoices.length,
@@ -74,7 +84,7 @@ export const CustomersPage: React.FC = () => {
           pendingAmount,
         };
       });
-  }, [db.customers, db.sales, search]);
+  }, [db.customers, db.sales, db.urd_bills, db.urd_adjustments, search]);
 
   const totalReceivable = useMemo(
     () => db.sales.reduce((sum, s) => sum + s.balance_due, 0),
@@ -173,23 +183,29 @@ export const CustomersPage: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-zinc-700">GSTIN (Optional)</label>
+              <label className="block text-xs font-medium text-zinc-700">GSTIN / PAN (Optional)</label>
               <input
                 type="text"
                 value={gstin}
-                onChange={(e) => setGstin(e.target.value.toUpperCase())}
-                placeholder="27AAAAA0000A1Z5"
-                className="mt-1 w-full rounded-lg border border-[#E7E5E0] px-3 py-2 font-mono-num text-sm uppercase outline-none focus:border-[#9A6B1C]"
+                maxLength={15}
+                onChange={(e) => setGstin(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                placeholder="GSTIN (15) or PAN (10)"
+                className={`mt-1 w-full rounded-lg border px-3 py-2 font-mono-num text-sm uppercase outline-none focus:border-[#9A6B1C] ${
+                  taxInfo.error ? 'border-rose-400' : 'border-[#E7E5E0]'
+                }`}
               />
+              <TaxIdHint info={taxInfo} />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-zinc-700">Address (Optional)</label>
-              <input
-                type="text"
+            <div className="sm:col-span-2 lg:col-span-4">
+              <label className="block text-xs font-medium text-zinc-700">
+                Address {editingId ? '' : '*'}
+              </label>
+              <textarea
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
-                placeholder="City / Locality"
-                className="mt-1 w-full rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C]"
+                rows={2}
+                placeholder="House / Building, Street, Area, City, PIN"
+                className="mt-1 w-full resize-none rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C]"
               />
             </div>
           </div>
@@ -225,18 +241,19 @@ export const CustomersPage: React.FC = () => {
               <th className="px-4 py-3 text-right">Total Purchases</th>
               <th className="px-4 py-3 text-right">Purchase Value</th>
               <th className="px-4 py-3 text-right">Pending Due</th>
+              <th className="px-4 py-3 text-right">URD Balance</th>
               <th className="px-4 py-3 text-right">Actions</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[#F0EFEA]">
             {customerSummaries.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-4 py-10 text-center text-sm text-zinc-500">
+                <td colSpan={7} className="px-4 py-10 text-center text-sm text-zinc-500">
                   No customers found. Walk-in buyers do not require registration.
                 </td>
               </tr>
             ) : (
-              customerSummaries.map(({ customer, invoices, purchaseCount, totalValue, pendingAmount }) => {
+              customerSummaries.map(({ customer, invoices, purchaseCount, totalValue, pendingAmount, urdBalance }) => {
                 const isExpanded = expandedId === customer.id;
                 return (
                   <React.Fragment key={customer.id}>
@@ -254,6 +271,9 @@ export const CustomersPage: React.FC = () => {
                             GSTIN: {customer.gstin}
                           </div>
                         )}
+                        {customer.pan && (
+                          <div className="font-mono-num text-[11px] text-zinc-500">PAN: {customer.pan}</div>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-num text-zinc-700">
                         {purchaseCount}
@@ -268,6 +288,15 @@ export const CustomersPage: React.FC = () => {
                           </span>
                         ) : (
                           <span className="text-emerald-700">Clear</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono-num text-xs">
+                        {urdBalance > 0 ? (
+                          <span className="font-semibold text-[#8A5E0B]" title="Unused old gold value, usable on sales bills">
+                            {formatINR(urdBalance)}
+                          </span>
+                        ) : (
+                          <span className="text-zinc-400">—</span>
                         )}
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap text-xs font-medium">
@@ -294,7 +323,7 @@ export const CustomersPage: React.FC = () => {
                     </tr>
                     {isExpanded && (
                       <tr className="bg-[#FAF9F6]">
-                        <td colSpan={6} className="px-6 py-4">
+                        <td colSpan={7} className="px-6 py-4">
                           <div className="text-xs font-semibold text-zinc-700">
                             Previous Invoices ({invoices.length})
                           </div>
@@ -373,7 +402,7 @@ export const CustomersPage: React.FC = () => {
                                   onChange={(e) => setPayMode(e.target.value as PaymentMode)}
                                   className="mt-0.5 rounded-md border border-[#E7E5E0] bg-white px-2.5 py-1.5 text-xs"
                                 >
-                                  {db.shop_settings.enabled_payment_modes.map((m) => (
+                                  {SALE_PAYMENT_MODES.filter((m) => m !== URD_MODE || urdBalance > 0).map((m) => (
                                     <option key={m} value={m}>
                                       {m}
                                     </option>

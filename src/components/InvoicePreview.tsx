@@ -50,7 +50,15 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
           }
         })
       );
-      generateInvoicePdf(sale, items, payments, shop, format, pdfPhotos);
+      let logo: Awaited<ReturnType<typeof toPdfImage>> | undefined;
+      if (shop.logo_data_url) {
+        try {
+          logo = await toPdfImage(shop.logo_data_url, 240);
+        } catch (err) {
+          console.warn('Logo left out of PDF', err);
+        }
+      }
+      generateInvoicePdf(sale, items, payments, shop, format, pdfPhotos, logo);
     } finally {
       setPdfBusy(false);
     }
@@ -140,7 +148,9 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
       {format === 'A4' ? (
         <div className="rounded-xl border border-[#E7E5E0] bg-white p-6 sm:p-8">
           <div className="flex flex-col justify-between gap-4 border-b border-[#E7E5E0] pb-5 sm:flex-row">
-            <div>
+            <div className="flex items-start gap-3">
+              {shop.logo_data_url && <img src={shop.logo_data_url} alt="" className="h-14 w-14 shrink-0 object-contain" />}
+              <div>
               <h2 className="font-display text-xl font-bold text-zinc-900">{shop.shop_name}</h2>
               <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-600">{shop.address}</p>
               <p className="mt-1 text-xs text-zinc-600">
@@ -152,6 +162,7 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
                   GSTIN: {shop.gstin}
                 </p>
               )}
+            </div>
             </div>
             <div className="sm:text-right">
               <div className="font-display text-base font-bold tracking-wide text-[#9A6B1C]">
@@ -174,15 +185,18 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
               <div className="text-xs font-medium text-zinc-500">Billed To</div>
               <div className="mt-0.5 text-sm font-semibold text-zinc-900">{sale.customer_name}</div>
               <div className="text-xs text-zinc-600">
-                {sale.customer_mobile || 'Walk-in customer'}
-                {sale.customer_gstin ? ` · GSTIN: ${sale.customer_gstin}` : ''}
+                {sale.customer_mobile || (sale.is_walk_in ? 'Walk-in customer' : '')}
               </div>
-            </div>
-            <div className="text-xs text-zinc-500 sm:text-right">
-              Rate Captured — Gold 999.9:{' '}
-              <span className="font-mono-num text-zinc-800">₹{sale.gold_rate_snapshot}/g</span> · Silver
-              999.9:{' '}
-              <span className="font-mono-num text-zinc-800">₹{sale.silver_rate_snapshot}/g</span>
+              {sale.customer_address && (
+                <div className="mt-0.5 max-w-md whitespace-pre-line text-xs leading-relaxed text-zinc-600">
+                  {sale.customer_address}
+                </div>
+              )}
+              {(sale.customer_gstin || sale.customer_pan) && (
+                <div className="mt-0.5 font-mono-num text-xs font-medium text-zinc-800">
+                  {sale.customer_gstin ? `GSTIN: ${sale.customer_gstin}` : `PAN: ${sale.customer_pan}`}
+                </div>
+              )}
             </div>
           </div>
 
@@ -328,6 +342,7 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
         /* Compact Thermal 80mm Receipt Preview */
         <div className="mx-auto w-full max-w-[320px] rounded-xl border border-[#E7E5E0] bg-white p-5 font-mono-num text-xs text-zinc-900">
           <div className="text-center">
+            {shop.logo_data_url && <img src={shop.logo_data_url} alt="" className="mx-auto mb-1 h-10 w-10 object-contain" />}
             <div className="text-sm font-bold">{shop.shop_name}</div>
             <div className="mt-0.5 text-[11px] leading-snug text-zinc-600">{shop.address}</div>
             {shop.phone && <div className="text-[11px] text-zinc-600">Ph: {shop.phone}</div>}
@@ -342,6 +357,14 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
           </div>
           <div className="mt-0.5 text-[11px]">Cust: {sale.customer_name}</div>
           {sale.customer_mobile && <div className="text-[11px]">Mob: {sale.customer_mobile}</div>}
+          {sale.customer_address && (
+            <div className="whitespace-pre-line text-[11px] leading-snug">Addr: {sale.customer_address}</div>
+          )}
+          {sale.customer_gstin ? (
+            <div className="text-[11px]">GSTIN: {sale.customer_gstin}</div>
+          ) : (
+            sale.customer_pan && <div className="text-[11px]">PAN: {sale.customer_pan}</div>
+          )}
 
           <div className="my-3 border-t border-dashed border-zinc-300" />
           <div className="space-y-2.5">

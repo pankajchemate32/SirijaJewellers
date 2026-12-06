@@ -78,7 +78,7 @@ const cloudBackend: PhotoBackend = {
     const out: PhotoIndexEntry[] = [];
     for (let from = 0; ; from += PAGE) {
       const { data, error } = await client
-        .from('item_photos')
+        .from('jwms_item_photos')
         .select('id, updated_at')
         .order('id')
         .range(from, from + PAGE - 1);
@@ -90,14 +90,14 @@ const cloudBackend: PhotoBackend = {
   },
   async getMany(ids) {
     if (ids.length === 0) return [];
-    const { data, error } = await supabase!.from('item_photos').select(COLUMNS).in('id', ids);
+    const { data, error } = await supabase!.from('jwms_item_photos').select(COLUMNS).in('id', ids);
     if (error) throw new Error(friendlyPhotoError(error.message));
     return (data || []).map((r) => fromRow(r as Record<string, unknown>));
   },
   async getAll() {
     const out: ItemPhoto[] = [];
     for (let from = 0; ; from += 200) {
-      const { data, error } = await supabase!.from('item_photos').select(COLUMNS).order('id').range(from, from + 199);
+      const { data, error } = await supabase!.from('jwms_item_photos').select(COLUMNS).order('id').range(from, from + 199);
       if (error) throw new Error(friendlyPhotoError(error.message));
       out.push(...(data || []).map((r) => fromRow(r as Record<string, unknown>)));
       if (!data || data.length < 200) break;
@@ -105,7 +105,7 @@ const cloudBackend: PhotoBackend = {
     return out;
   },
   async save(photo) {
-    const { error } = await supabase!.rpc('save_item_photo', {
+    const { error } = await supabase!.rpc('jwms_save_item_photo', {
       p_owner_type: photo.owner_type,
       p_owner_id: photo.owner_id,
       p_data_url: photo.data_url,
@@ -119,7 +119,7 @@ const cloudBackend: PhotoBackend = {
     return saved;
   },
   async remove(ownerType, ownerId) {
-    const { error } = await supabase!.rpc('delete_item_photo', { p_owner_type: ownerType, p_owner_id: ownerId });
+    const { error } = await supabase!.rpc('jwms_delete_item_photo', { p_owner_type: ownerType, p_owner_id: ownerId });
     if (error) throw new Error(friendlyPhotoError(error.message));
   },
   async clearAll() {

@@ -1,12 +1,149 @@
 import React, { useState } from 'react';
-import { Database, Download, Lock, Plus, RotateCcw, Save, Upload } from 'lucide-react';
+import { Database, Download, Hash, ImagePlus, Lock, Plus, RotateCcw, Save, Trash2, Upload } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { usePhotos } from '../context/PhotoContext';
 import { useStore } from '../context/StoreContext';
-import { InvoiceFormat, MetalType, PaymentMode, TaxMode, UserRole } from '../types/database';
+import { ROLE_DESCRIPTIONS, ROLE_LABELS, ROLES } from '../lib/permissions';
+import { formatSerial } from '../lib/serials';
+import { InvoiceFormat, MetalType, PaymentMode, SALE_PAYMENT_MODES, SerialPrefixRule, TaxMode, UserRole } from '../types/database';
 import { formatDateTimeDisplay, formatINR } from '../utils/format';
+import { compressImage } from '../utils/image';
 
-const ALL_PAYMENT_MODES: PaymentMode[] = ['Cash', 'UPI', 'Card', 'Bank Transfer', 'Other'];
+const ALL_PAYMENT_MODES: PaymentMode[] = SALE_PAYMENT_MODES;
+
+/** Supplier-name → serial prefix rules (Admin edits; others can see them). */
+const SerialRulesSection: React.FC = () => {
+  const { db, allowed, saveSerialRule } = useStore();
+  const canEdit = allowed('settings.edit');
+  const blank = { id: undefined as string | undefined, match_text: '', prefix: '', digits: '6', priority: '1', active: true };
+  const [form, setForm] = useState(blank);
+  const [error, setError] = useState('');
+  const rules = [...db.serial_prefix_rules].sort((a, b) => Number(!a.match_text) - Number(!b.match_text) || a.priority - b.priority);
+  const counterFor = (r: SerialPrefixRule) => db.serial_counters.find((c) => c.prefix === r.prefix)?.last_value;
+
+  return (
+    <section className="rounded-xl border border-[#E7E5E0] bg-white p-6">
+      <div className="flex items-center justify-between border-b border-[#E7E5E0] pb-4">
+        <div>
+          <h2 className="flex items-center gap-2 font-display text-base font-semibold text-zinc-900">
+            <Hash className="h-4 w-4 text-[#9A6B1C]" /> Purchase Serial Number Rules
+          </h2>
+          <p className="mt-0.5 text-xs text-zinc-500">
+            When the supplier name contains the match text (any case), each new coin / bar on a purchase gets the prefix and the
+            next running number, e.g. ABC-000001. A rule with blank match text is the default for every other supplier. With no
+            matching rule the serial is typed by hand.
+          </p>
+        </div>
+        {!canEdit && (
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500">
+            <Lock className="h-3.5 w-3.5" /> Admin only
+          </span>
+        )}
+      </div>
+      <div className="mt-4 overflow-x-auto">
+        <table className="w-full border-collapse text-left text-sm">
+          <thead>
+            <tr className="border-b border-[#E7E5E0] bg-[#FAF9F6] text-xs font-medium text-zinc-500">
+              <th className="px-4 py-2.5">Supplier name contains</th>
+              <th className="px-4 py-2.5">Prefix</th>
+              <th className="px-4 py-2.5">Example</th>
+              <th className="px-4 py-2.5">Priority</th>
+              <th className="px-4 py-2.5">Status</th>
+              {canEdit && <th className="px-4 py-2.5 text-right">Action</th>}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[#F0EFEA]">
+            {rules.length === 0 && (
+              <tr>
+                <td colSpan={6} className="px-4 py-4 text-center text-xs text-zinc-500">No rules yet: serial numbers are typed by hand.</td>
+              </tr>
+            )}
+            {rules.map((r) => (
+              <tr key={r.id}>
+                <td className="px-4 py-2.5 font-medium text-zinc-900">{r.match_text || <span className="text-zinc-500">(default: any other supplier)</span>}</td>
+                <td className="px-4 py-2.5 font-mono-num text-xs">{r.prefix}</td>
+                <td className="px-4 py-2.5 font-mono-num text-xs text-zinc-600">
+                  {formatSerial(r.prefix, (counterFor(r) ?? 0) + 1, r.digits)}
+                  {counterFor(r) !== undefined && <span className="ml-1 text-zinc-400">(next)</span>}
+                </td>
+                <td className="px-4 py-2.5 text-xs">{r.priority}</td>
+                <td className="px-4 py-2.5 text-xs">
+                  <span className={r.active ? 'text-emerald-700' : 'text-zinc-400'}>{r.active ? 'Active' : 'Off'}</span>
+                </td>
+                {canEdit && (
+                  <td className="px-4 py-2.5 text-right text-xs">
+                    <button
+                      type="button"
+                      className="font-medium text-[#9A6B1C] hover:underline"
+                      onClick={() =>
+                        setForm({ id: r.id, match_text: r.match_text, prefix: r.prefix, digits: String(r.digits), priority: String(r.priority), active: r.active })
+                      }
+                    >
+                      Edit
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {canEdit && (
+        <form
+          className="mt-5 grid grid-cols-1 gap-3 border-t border-[#E7E5E0] pt-4 sm:grid-cols-6"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setError('');
+            const res = saveSerialRule({
+              id: form.id,
+              match_text: form.match_text,
+              prefix: form.prefix,
+              digits: parseInt(form.digits, 10) || 6,
+              priority: parseInt(form.priority, 10) || 1,
+              active: form.active,
+            });
+            if (!res.ok) setError(res.error || 'Could not save the rule.');
+            else setForm(blank);
+          }}
+        >
+          <input
+            placeholder="Supplier name contains (blank = default)"
+            value={form.match_text}
+            onChange={(e) => setForm({ ...form, match_text: e.target.value })}
+            className="rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C] sm:col-span-2"
+          />
+          <input
+            required
+            placeholder="Prefix e.g. ABC-"
+            value={form.prefix}
+            onChange={(e) => setForm({ ...form, prefix: e.target.value.toUpperCase() })}
+            className="rounded-lg border border-[#E7E5E0] px-3 py-2 font-mono-num text-sm outline-none focus:border-[#9A6B1C]"
+          />
+          <input
+            type="number"
+            min={1}
+            max={12}
+            title="Digits in the running number"
+            value={form.digits}
+            onChange={(e) => setForm({ ...form, digits: e.target.value })}
+            className="rounded-lg border border-[#E7E5E0] px-3 py-2 font-mono-num text-sm outline-none focus:border-[#9A6B1C]"
+          />
+          <label className="inline-flex items-center gap-2 text-xs text-zinc-700">
+            <input type="checkbox" checked={form.active} onChange={(e) => setForm({ ...form, active: e.target.checked })} className="accent-[#9A6B1C]" />
+            Active
+          </label>
+          <button
+            type="submit"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#9A6B1C] px-4 py-2 text-sm font-medium text-white hover:bg-[#825814]"
+          >
+            <Save className="h-4 w-4" /> {form.id ? 'Update Rule' : 'Add Rule'}
+          </button>
+          {error && <p className="text-xs text-red-700 sm:col-span-6">{error}</p>}
+        </form>
+      )}
+    </section>
+  );
+};
 
 export const SettingsPage: React.FC = () => {
   const {
@@ -17,6 +154,8 @@ export const SettingsPage: React.FC = () => {
     recordMetalRate,
     addUser,
     toggleUserActive,
+    changeUserRole,
+    allowed,
     resetSampleData,
     restoreBackup,
     isCloudMode,
@@ -24,7 +163,13 @@ export const SettingsPage: React.FC = () => {
   } = useStore();
   const { exportAllPhotos } = usePhotos();
 
-  const isOwner = currentUser?.role === 'owner';
+  // Application settings: Admin only. Managers still see this page for rates, users and backups.
+  const isOwner = allowed('settings.edit');
+  const canManageUsers = allowed('users.manage');
+  const canManageAdmins = allowed('users.manageAdmins');
+  const canReplaceData = allowed('data.replace');
+  const canEditRates = allowed('rates.edit');
+  const [logo, setLogo] = useState(db.shop_settings.logo_data_url || '');
 
   // Metal Rate Form
   const [rateMetal, setRateMetal] = useState<MetalType>('Gold');
@@ -57,7 +202,7 @@ export const SettingsPage: React.FC = () => {
   // Add User Form
   const [newUserName, setNewUserName] = useState('');
   const [newUserEmail, setNewUserEmail] = useState('');
-  const [newUserRole, setNewUserRole] = useState<UserRole>('staff');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('sales');
   const [newUserPin, setNewUserPin] = useState('');
   const [userError, setUserError] = useState('');
 
@@ -98,6 +243,7 @@ export const SettingsPage: React.FC = () => {
       default_gold_making_charge: Math.max(0, parseFloat(goldMaking) || 0),
       default_silver_making_charge: Math.max(0, parseFloat(silverMaking) || 0),
       enabled_payment_modes: enabledModes,
+      logo_data_url: logo,
     });
   };
 
@@ -132,12 +278,12 @@ export const SettingsPage: React.FC = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `SirijaJewellers_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `${(db.shop_settings.shop_name || 'Shop').replace(/[^A-Za-z0-9]+/g, '')}_Backup_${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
     notify(
       'success',
-      `Downloaded JSON backup of all 14 tables${itemPhotos.length ? ` and ${itemPhotos.length} item photo(s)` : ''}.`
+      `Downloaded JSON backup${itemPhotos.length ? ` and ${itemPhotos.length} item photo(s)` : ''}.`
     );
   };
 
@@ -172,6 +318,7 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
 
+        {canEditRates && (
         <form onSubmit={handleSaveRate} className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
           <div>
             <label className="block text-xs font-medium text-zinc-700">Metal</label>
@@ -236,6 +383,7 @@ export const SettingsPage: React.FC = () => {
             />
           </div>
         </form>
+        )}
 
         <div className="mt-5 overflow-x-auto border-t border-[#E7E5E0] pt-4">
           <div className="mb-2 text-xs font-semibold text-zinc-600">Recent Rate History</div>
@@ -284,7 +432,7 @@ export const SettingsPage: React.FC = () => {
           </div>
           {!isOwner && (
             <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-500">
-              <Lock className="h-3.5 w-3.5" /> Owner only
+              <Lock className="h-3.5 w-3.5" /> Admin only
             </span>
           )}
         </div>
@@ -330,6 +478,45 @@ export const SettingsPage: React.FC = () => {
                 onChange={(e) => setAddress(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C] disabled:bg-zinc-50"
               />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-3">
+              <label className="block text-xs font-medium text-zinc-700">Logo (shown in the menu, on the login page and on invoices)</label>
+              <div className="mt-1 flex items-center gap-3">
+                {logo ? (
+                  <img src={logo} alt="Shop logo" className="h-14 w-14 rounded-lg border border-[#E7E5E0] object-contain" />
+                ) : (
+                  <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-dashed border-[#E7E5E0] text-[10px] text-zinc-400">No logo</div>
+                )}
+                {isOwner && (
+                  <>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E7E5E0] bg-white px-3 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50">
+                      <ImagePlus className="h-4 w-4 text-[#9A6B1C]" /> Upload logo
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          try {
+                            const img = await compressImage(file, 320, 40 * 1024);
+                            setLogo(img.dataUrl);
+                          } catch (err) {
+                            notify('error', `Could not use this picture: ${(err as Error).message}`);
+                          }
+                        }}
+                      />
+                    </label>
+                    {logo && (
+                      <button type="button" onClick={() => setLogo('')} className="inline-flex items-center gap-1 text-xs text-red-700 hover:underline">
+                        <Trash2 className="h-3.5 w-3.5" /> Remove
+                      </button>
+                    )}
+                    <span className="text-[11px] text-zinc-500">Save Shop Settings to apply.</span>
+                  </>
+                )}
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium text-zinc-700">Shop GSTIN</label>
@@ -473,8 +660,8 @@ export const SettingsPage: React.FC = () => {
             Users &amp; Role Permissions
           </h2>
           <p className="mt-0.5 text-xs text-zinc-500">
-            Owners have full access including purchase reversals and tax settings. Staff can bill,
-            import stock, and collect payments but cannot delete or reverse completed transactions.
+            {ROLES.map((r) => `${ROLE_LABELS[r]}: ${ROLE_DESCRIPTIONS[r]}`).join(' · ')}. Only an Admin can create or change
+            Admin accounts.
           </p>
         </div>
 
@@ -486,7 +673,7 @@ export const SettingsPage: React.FC = () => {
                 <th className="px-4 py-2.5">Email</th>
                 <th className="px-4 py-2.5">Role</th>
                 <th className="px-4 py-2.5">Status</th>
-                {isOwner && <th className="px-4 py-2.5 text-right">Action</th>}
+                {canManageUsers && <th className="px-4 py-2.5 text-right">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-[#F0EFEA]">
@@ -495,16 +682,33 @@ export const SettingsPage: React.FC = () => {
                   <td className="px-4 py-2.5 font-medium text-zinc-900">{u.name}</td>
                   <td className="px-4 py-2.5 text-xs text-zinc-600">{u.email}</td>
                   <td className="px-4 py-2.5 text-xs font-medium text-zinc-800">
-                    {u.role === 'owner' ? 'Owner' : 'Staff'}
+                    {canManageUsers && u.id !== currentUser?.id && (canManageAdmins || u.role !== 'admin') ? (
+                      <select
+                        value={u.role}
+                        onChange={(e) => {
+                          const res = changeUserRole(u.id, e.target.value as UserRole);
+                          if (!res.ok) notify('error', res.error || 'Could not change the role.');
+                        }}
+                        className="rounded-md border border-[#E7E5E0] bg-white px-2 py-1 text-xs"
+                      >
+                        {ROLES.filter((r) => canManageAdmins || r !== 'admin').map((r) => (
+                          <option key={r} value={r}>
+                            {ROLE_LABELS[r]}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      ROLE_LABELS[u.role]
+                    )}
                   </td>
                   <td className="px-4 py-2.5 text-xs">
                     <span className={u.active ? 'text-emerald-700' : 'text-zinc-400'}>
                       {u.active ? 'Active' : 'Inactive'}
                     </span>
                   </td>
-                  {isOwner && (
+                  {canManageUsers && (
                     <td className="px-4 py-2.5 text-right text-xs">
-                      {u.id !== currentUser?.id && (
+                      {u.id !== currentUser?.id && (canManageAdmins || u.role !== 'admin') && (
                         <button
                           type="button"
                           onClick={() => toggleUserActive(u.id)}
@@ -521,12 +725,12 @@ export const SettingsPage: React.FC = () => {
           </table>
         </div>
 
-        {isOwner && (
+        {canManageUsers && (
           <form onSubmit={handleAddUser} className="mt-5 grid grid-cols-1 gap-3 border-t border-[#E7E5E0] pt-4 sm:grid-cols-5">
             <input
               type="text"
               required
-              placeholder="Staff name"
+              placeholder="User name"
               value={newUserName}
               onChange={(e) => setNewUserName(e.target.value)}
               className="rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C]"
@@ -544,8 +748,11 @@ export const SettingsPage: React.FC = () => {
               onChange={(e) => setNewUserRole(e.target.value as UserRole)}
               className="rounded-lg border border-[#E7E5E0] bg-white px-3 py-2 text-sm outline-none focus:border-[#9A6B1C]"
             >
-              <option value="staff">Staff</option>
-              <option value="owner">Owner</option>
+              {ROLES.filter((r) => canManageAdmins || r !== 'admin').map((r) => (
+                <option key={r} value={r}>
+                  {ROLE_LABELS[r]}
+                </option>
+              ))}
             </select>
             {isCloudMode ? (
               <p className="self-center text-xs text-zinc-500">They create their own password at sign-in using this email.</p>
@@ -572,6 +779,8 @@ export const SettingsPage: React.FC = () => {
           </form>
         )}
       </section>
+
+      <SerialRulesSection />
 
       {/* 4. DATA BACKUP & SUPABASE MIGRATION PATH */}
       <section className="rounded-xl border border-[#E7E5E0] bg-white p-6">
@@ -609,7 +818,7 @@ export const SettingsPage: React.FC = () => {
               <Download className="h-4 w-4 text-[#9A6B1C]" />
               <span>Download Backup</span>
             </button>
-            {isOwner && (
+            {canReplaceData && (
               <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E7E5E0] bg-white px-4 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50 whitespace-nowrap">
                 <Upload className="h-4 w-4 text-[#9A6B1C]" />
                 <span>Restore Backup</span>
@@ -631,7 +840,8 @@ export const SettingsPage: React.FC = () => {
                 />
               </label>
             )}
-            {isOwner && (
+            {/* Sample data is for trying the app in Local Mode only; never offered on the live database. */}
+            {canReplaceData && !isCloudMode && (
               <button
                 type="button"
                 onClick={() => setConfirmReset(true)}

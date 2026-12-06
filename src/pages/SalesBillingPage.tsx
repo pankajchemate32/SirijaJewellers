@@ -16,15 +16,29 @@ import { InvoicePreview } from '../components/InvoicePreview';
 import { ItemPhotoThumb, PhotoThumb } from '../components/ItemPhoto';
 import { useItemPhoto } from '../context/PhotoContext';
 import { useStore } from '../context/StoreContext';
-import { Payment, PaymentMode, ReturnResolution, Sale, SaleItem, TaxMode } from '../types/database';
+import { customerUrdBalance } from '../lib/urd';
+import {
+  CASH_BANK_MODES,
+  Payment,
+  PaymentMode,
+  ReturnResolution,
+  Sale,
+  SALE_PAYMENT_MODES,
+  SaleItem,
+  TaxMode,
+  URD_MODE,
+} from '../types/database';
 import {
   calculateTaxBreakdown,
   formatDateDisplay,
   formatINR,
   formatWeight,
+  parseTaxId,
   round2,
   todayISO,
+  taxIdOf,
 } from '../utils/format';
+import { TaxIdHint } from '../components/TaxIdHint';
 
 interface CartLine {
   stock_item_id: string;
@@ -67,14 +81,17 @@ export const SalesBillingPage: React.FC = () => {
 
   // --- POS CUSTOMER STATE ---
   const [saleDate, setSaleDate] = useState(todayISO());
-  const [isWalkIn, setIsWalkIn] = useState(true);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
   const [customerSearch, setCustomerSearch] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [customerMobile, setCustomerMobile] = useState('');
-  const [customerGstin, setCustomerGstin] = useState('');
+  const [customerTaxId, setCustomerTaxId] = useState('');
+  const [customerAddress, setCustomerAddress] = useState('');
+  // Off = one-off (walk-in) bill: the customer is not added to the customer list.
   const [saveNewCustomer, setSaveNewCustomer] = useState(true);
+  const customerTaxInfo = parseTaxId(customerTaxId);
+  const customerTaxIdError = customerTaxInfo.error;
 
   // --- POS PRODUCT & SERIAL DROPDOWN STATE ---
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('ALL');
@@ -95,7 +112,7 @@ export const SalesBillingPage: React.FC = () => {
   const [gstRate, setGstRate] = useState<number>(db.shop_settings.default_gst_rate);
   const [billNotes, setBillNotes] = useState('');
   const [payments, setPayments] = useState<PaymentRow[]>([
-    { id: 'p1', mode: 'UPI', amount: '', notes: '' },
+    { id: 'p1', mode: 'Cash', amount: '', notes: '' },
   ]);
   const [autoFillFullPayment, setAutoFillFullPayment] = useState(true);
   const [posError, setPosError] = useState('');
@@ -111,7 +128,7 @@ export const SalesBillingPage: React.FC = () => {
   const [viewingSaleId, setViewingSaleId] = useState<string | null>(null);
   const [collectingSaleId, setCollectingSaleId] = useState<string | null>(null);
   const [collectAmount, setCollectAmount] = useState('');
-  const [collectMode, setCollectMode] = useState<PaymentMode>('UPI');
+  const [collectMode, setCollectMode] = useState<PaymentMode>('Cash');
   const [collectNotes, setCollectNotes] = useState('');
 
   // --- RETURNS STATE ---
@@ -238,7 +255,8 @@ export const SalesBillingPage: React.FC = () => {
         (c) =>
           c.name.toLowerCase().includes(q) ||
           c.mobile.toLowerCase().includes(q) ||
-          c.gstin.toLowerCase().includes(q)
+          c.gstin.toLowerCase().includes(q) ||
+          (c.pan || '').toLowerCase().includes(q)
       )
       .slice(0, 8);
   }, [db.customers, customerSearch]);
@@ -355,15 +373,52 @@ export const SalesBillingPage: React.FC = () => {
     };
   }, [cart, gstRate, taxMode]);
 
+  // URD (old gold) balance of the selected saved customer, usable as a payment mode on this bill.
+  const urdBalance = useMemo(
+    () => (selectedCustomerId ? customerUrdBalance(selectedCustomerId, db.urd_bills, db.urd_adjustments) : 0),
+    [selectedCustomerId, db.urd_bills, db.urd_adjustments]
+  );
+
   const effectivePayments = useMemo(() => {
     if (autoFillFullPayment && payments.length === 1) {
-      return [{ ...payments[0], numericAmount: totals.grandTotal }];
+      const full = payments[0].mode === URD_MODE ? Math.min(urdBalance, totals.grandTotal) : totals.grandTotal;
+      return [{ ...payments[0], numericAmount: round2(full) }];
     }
     return payments.map((p) => ({
       ...p,
       numericAmount: Math.max(0, round2(parseFloat(p.amount) || 0)),
     }));
-  }, [payments, autoFillFullPayment, totals.grandTotal]);
+  }, [payments, autoFillFullPayment, totals.grandTotal, urdBalance]);
+  const urdUsedOnBill = round2(effectivePayments.filter((p) => p.mode === URD_MODE).reduce((s, p) => s + p.numericAmount, 0));
+  const urdOverBalance = urdUsedOnBill > urdBalance + 0.005;
+
+  // A different customer (or none) without URD balance: drop URD payment lines.
+  useEffect(() => {
+    if (urdBalance > 0) return;
+    setPayments((prev) =>
+      prev.some((p) => p.mode === URD_MODE)
+        ? prev.length === 1
+          ? [{ ...prev[0], mode: 'Cash' }]
+          : prev.map((p) => (p.mode === URD_MODE ? { ...p, mode: 'Cash' } : p))
+        : prev
+    );
+  }, [urdBalance]);
+
+  /** Uses the customer's URD balance (up to the bill amount) and puts the rest on Cash. */
+  const applyUrdBalance = () => {
+    const use = round2(Math.min(urdBalance, totals.grandTotal));
+    if (use <= 0) return;
+    const rest = round2(totals.grandTotal - use);
+    setAutoFillFullPayment(false);
+    setPayments(
+      rest > 0
+        ? [
+            { id: 'p_urd', mode: URD_MODE, amount: String(use), notes: '' },
+            { id: `p_${Date.now()}`, mode: 'Cash', amount: String(rest), notes: '' },
+          ]
+        : [{ id: 'p_urd', mode: URD_MODE, amount: String(use), notes: '' }]
+    );
+  };
 
   const totalReceived = useMemo(
     () => round2(effectivePayments.reduce((sum, p) => sum + p.numericAmount, 0)),
@@ -397,12 +452,13 @@ export const SalesBillingPage: React.FC = () => {
 
   const resetPosForm = () => {
     setSaleDate(todayISO());
-    setIsWalkIn(true);
     setSelectedCustomerId(null);
     setCustomerSearch('');
     setCustomerName('');
     setCustomerMobile('');
-    setCustomerGstin('');
+    setCustomerTaxId('');
+    setCustomerAddress('');
+    setSaveNewCustomer(true);
     setCategoryFilter('ALL');
     setWeightFilter('ALL');
     setProductQuery('');
@@ -414,7 +470,7 @@ export const SalesBillingPage: React.FC = () => {
     setTaxMode(db.shop_settings.default_tax_mode);
     setGstRate(db.shop_settings.default_gst_rate);
     setBillNotes('');
-    setPayments([{ id: 'p1', mode: 'UPI', amount: '', notes: '' }]);
+    setPayments([{ id: 'p1', mode: 'Cash', amount: '', notes: '' }]);
     setAutoFillFullPayment(true);
     setPosError('');
     setCompletedBill(null);
@@ -427,18 +483,36 @@ export const SalesBillingPage: React.FC = () => {
       setPosError('Please add at least one coin or bar to the bill.');
       return;
     }
-    if (!isWalkIn && !customerName.trim()) {
-      setPosError('Enter customer name or choose Walk-in Customer.');
+    if (urdOverBalance) {
+      setPosError(`URD (Old Gold) used is more than the customer's available URD balance of ${formatINR(urdBalance)}.`);
       return;
+    }
+    if (customerTaxIdError) {
+      setPosError(`Customer ${customerTaxIdError}`);
+      return;
+    }
+    if (!selectedCustomerId && saveNewCustomer) {
+      const missing = [
+        !customerName.trim() && 'name',
+        !customerMobile.trim() && 'mobile',
+        !customerAddress.trim() && 'address',
+      ].filter(Boolean);
+      if (missing.length) {
+        setPosError(
+          `To save this new customer, enter their ${missing.join(', ')}. Or untick Save for a one-off (walk-in) bill.`
+        );
+        return;
+      }
     }
 
     const res = createSale({
       sale_date: saleDate,
-      customer_id: isWalkIn ? null : selectedCustomerId,
-      customer_name: isWalkIn ? customerName.trim() || 'Walk-in Customer' : customerName.trim(),
+      customer_id: selectedCustomerId,
+      customer_name: customerName.trim(),
       customer_mobile: customerMobile.trim(),
-      customer_gstin: customerGstin.trim(),
-      is_walk_in: isWalkIn,
+      customer_gstin: customerTaxInfo.gstin,
+      customer_pan: customerTaxInfo.pan,
+      customer_address: customerAddress.trim(),
       save_new_customer: saveNewCustomer,
       tax_mode: taxMode,
       gst_rate: gstRate,
@@ -455,7 +529,8 @@ export const SalesBillingPage: React.FC = () => {
         .map((p) => ({
           mode: p.mode,
           amount: p.numericAmount,
-          notes: p.notes,
+          reference_no: p.mode === URD_MODE ? '' : p.notes,
+          notes: '',
         })),
     });
 
@@ -574,7 +649,17 @@ export const SalesBillingPage: React.FC = () => {
     }
   };
 
-  const enabledModes = db.shop_settings.enabled_payment_modes;
+  // New bills: Cash, Pine Labs Machine, Bank Transfer, and URD (Old Gold) only when the customer has a balance.
+  const enabledModes = SALE_PAYMENT_MODES.filter(
+    (m) => (db.shop_settings.enabled_payment_modes.includes(m) || m === URD_MODE) && (m !== URD_MODE || urdBalance > 0)
+  );
+  const collectingSale = collectingSaleId ? db.sales.find((x) => x.id === collectingSaleId) : undefined;
+  const collectUrdBalance = collectingSale?.customer_id
+    ? customerUrdBalance(collectingSale.customer_id, db.urd_bills, db.urd_adjustments)
+    : 0;
+  const collectModes = SALE_PAYMENT_MODES.filter(
+    (m) => (db.shop_settings.enabled_payment_modes.includes(m) || m === URD_MODE) && (m !== URD_MODE || collectUrdBalance > 0)
+  );
 
   return (
     <div className="space-y-4">
@@ -695,36 +780,10 @@ export const SalesBillingPage: React.FC = () => {
                       <h2 className="font-display text-base font-bold text-slate-900">
                         1. Customer
                       </h2>
-                      <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsWalkIn(true);
-                            setSelectedCustomerId(null);
-                          }}
-                          className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                            isWalkIn
-                              ? 'bg-[#0F172A] text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Walk-in
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setIsWalkIn(false)}
-                          className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                            !isWalkIn
-                              ? 'bg-[#0F172A] text-white shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          Existing / New
-                        </button>
-                      </div>
+                      <span className="text-xs text-slate-500">Existing / New</span>
                     </div>
 
-                    {!isWalkIn && !selectedCustomerId && (
+                    {!selectedCustomerId && (
                       <div ref={customerComboRef} className="relative w-full sm:w-80">
                         <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                         <input
@@ -748,7 +807,8 @@ export const SalesBillingPage: React.FC = () => {
                                   setSelectedCustomerId(c.id);
                                   setCustomerName(c.name);
                                   setCustomerMobile(c.mobile);
-                                  setCustomerGstin(c.gstin);
+                                  setCustomerTaxId(taxIdOf(c));
+                                  setCustomerAddress(c.address || '');
                                   setCustomerSearch('');
                                   setCustomerDropdownOpen(false);
                                 }}
@@ -769,63 +829,86 @@ export const SalesBillingPage: React.FC = () => {
                     )}
                   </div>
 
-                  {selectedCustomerId && !isWalkIn ? (
-                    <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-2.5 text-sm">
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <span className="font-semibold text-slate-900">{customerName}</span>
-                        <span className="text-slate-300">·</span>
-                        <span className="font-mono-num text-slate-700">{customerMobile}</span>
-                        {customerGstin && (
-                          <>
-                            <span className="text-slate-300">·</span>
-                            <span className="font-mono-num text-xs text-slate-600">
-                              GSTIN {customerGstin}
-                            </span>
-                          </>
-                        )}
+                  {selectedCustomerId ? (
+                    <div className="mt-3.5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/60 px-4 py-2.5 text-sm">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <span className="font-semibold text-slate-900">{customerName}</span>
+                          <span className="text-slate-300">·</span>
+                          <span className="font-mono-num text-slate-700">{customerMobile}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedCustomerId(null);
+                            setCustomerName('');
+                            setCustomerMobile('');
+                            setCustomerTaxId('');
+                            setCustomerAddress('');
+                          }}
+                          className="text-xs font-semibold text-[#B4780C] hover:underline"
+                        >
+                          Change
+                        </button>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedCustomerId(null);
-                          setCustomerName('');
-                          setCustomerMobile('');
-                          setCustomerGstin('');
-                        }}
-                        className="text-xs font-semibold text-[#B4780C] hover:underline"
-                      >
-                        Change
-                      </button>
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        <textarea
+                          value={customerAddress}
+                          onChange={(e) => setCustomerAddress(e.target.value)}
+                          rows={2}
+                          placeholder="Customer Address (shown on bill)"
+                          className="resize-none rounded-lg border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-[#C88A12] sm:col-span-2"
+                        />
+                        <div>
+                          <input
+                            type="text"
+                            value={customerTaxId}
+                            maxLength={15}
+                            onChange={(e) => setCustomerTaxId(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                            placeholder="GSTIN / PAN (Optional)"
+                            className={`w-full rounded-lg border px-3.5 py-2.5 font-mono-num text-sm uppercase outline-none focus:border-[#C88A12] ${
+                              customerTaxIdError ? 'border-rose-400' : 'border-slate-300'
+                            }`}
+                          />
+                          <TaxIdHint info={customerTaxInfo} />
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Changes to address or GSTIN / PAN here are also saved to this customer.
+                      </p>
                     </div>
                   ) : (
-                    <div className="mt-3.5 grid grid-cols-1 gap-3 sm:grid-cols-3">
-                      <input
-                        type="text"
-                        value={customerName}
-                        onChange={(e) => setCustomerName(e.target.value)}
-                        placeholder={
-                          isWalkIn ? 'Customer Name (Optional — Walk-in)' : 'Customer Full Name *'
-                        }
-                        className="rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-[#C88A12]"
-                      />
-                      <input
-                        type="tel"
-                        value={customerMobile}
-                        onChange={(e) => setCustomerMobile(e.target.value)}
-                        placeholder="Mobile Number"
-                        className="rounded-lg border border-slate-300 px-3.5 py-2.5 font-mono-num text-sm outline-none focus:border-[#C88A12]"
-                      />
-                      <div className="flex items-center gap-2">
+                    <div className="mt-3.5 space-y-3">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                         <input
                           type="text"
-                          value={customerGstin}
-                          onChange={(e) => setCustomerGstin(e.target.value.toUpperCase())}
-                          placeholder="GSTIN (Optional)"
-                          className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 font-mono-num text-sm uppercase outline-none focus:border-[#C88A12]"
+                          value={customerName}
+                          onChange={(e) => setCustomerName(e.target.value)}
+                          placeholder={saveNewCustomer ? 'Customer Full Name *' : 'Customer Name (Optional)'}
+                          className="rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm outline-none focus:border-[#C88A12]"
                         />
-                        {!isWalkIn && !selectedCustomerId && (
+                        <input
+                          type="tel"
+                          value={customerMobile}
+                          onChange={(e) => setCustomerMobile(e.target.value)}
+                          placeholder={saveNewCustomer ? 'Mobile Number *' : 'Mobile Number'}
+                          className="rounded-lg border border-slate-300 px-3.5 py-2.5 font-mono-num text-sm outline-none focus:border-[#C88A12]"
+                        />
+                        <div className="flex items-start gap-2">
+                          <div className="min-w-0 flex-1">
+                            <input
+                              type="text"
+                              value={customerTaxId}
+                              maxLength={15}
+                              onChange={(e) => setCustomerTaxId(e.target.value.toUpperCase().replace(/\s+/g, ''))}
+                              placeholder="GSTIN / PAN (Optional)"
+                              className={`w-full rounded-lg border px-3.5 py-2.5 font-mono-num text-sm uppercase outline-none focus:border-[#C88A12] ${
+                                customerTaxIdError ? 'border-rose-400' : 'border-slate-300'
+                              }`}
+                            />
+                          </div>
                           <label
-                            title="Save to customer directory"
+                            title="Save to customer list. Untick for a one-off (walk-in) bill."
                             className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2.5 text-xs font-medium text-slate-700 whitespace-nowrap"
                           >
                             <input
@@ -837,8 +920,25 @@ export const SalesBillingPage: React.FC = () => {
                             <UserPlus className="h-3.5 w-3.5" />
                             <span>Save</span>
                           </label>
-                        )}
+                        </div>
                       </div>
+                      {customerTaxId && (
+                        <div className="-mt-1 flex justify-end">
+                          <TaxIdHint info={customerTaxInfo} />
+                        </div>
+                      )}
+                      <textarea
+                        value={customerAddress}
+                        onChange={(e) => setCustomerAddress(e.target.value)}
+                        rows={2}
+                        placeholder={saveNewCustomer ? 'Customer Address *' : 'Customer Address (Optional)'}
+                        className="w-full resize-none rounded-lg border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-[#C88A12]"
+                      />
+                      {!saveNewCustomer && (
+                        <p className="text-xs text-slate-500">
+                          Save is off: this is a one-off (walk-in) bill and the customer is not added to your customer list.
+                        </p>
+                      )}
                     </div>
                   )}
                 </section>
@@ -1368,9 +1468,36 @@ export const SalesBillingPage: React.FC = () => {
                       </button>
                     </div>
 
+                    {urdBalance > 0 && (
+                      <div className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-3 text-sm">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-amber-900">URD (Old Gold) balance available</span>
+                          <strong className="font-mono-num text-amber-900">{formatINR(urdBalance)}</strong>
+                        </div>
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          <span className="text-xs text-amber-800">
+                            {urdUsedOnBill > 0 ? `Using ${formatINR(urdUsedOnBill)} on this bill` : 'Not used on this bill yet'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={applyUrdBalance}
+                            disabled={totals.grandTotal <= 0}
+                            className="rounded-md bg-[#C88A12] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#AE750B] disabled:opacity-50"
+                          >
+                            Adjust URD{urdBalance < totals.grandTotal ? ' (full balance)' : ''}
+                          </button>
+                        </div>
+                        {urdOverBalance && (
+                          <p className="mt-2 text-xs font-semibold text-rose-700">
+                            URD used ({formatINR(urdUsedOnBill)}) is more than the available balance. Reduce it.
+                          </p>
+                        )}
+                      </div>
+                    )}
+
                     {payments.length === 1 ? (
                       <div className="space-y-3">
-                        <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                           {enabledModes.map((mode) => (
                             <button
                               key={mode}
@@ -1386,7 +1513,7 @@ export const SalesBillingPage: React.FC = () => {
                                   : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
                               }`}
                             >
-                              {mode === 'Bank Transfer' ? 'Bank' : mode}
+                              {mode === 'Bank Transfer' ? 'Bank' : mode === 'Pine Labs Machine' ? 'Pine Labs' : mode === URD_MODE ? 'URD' : mode}
                             </button>
                           ))}
                         </div>
@@ -1466,8 +1593,19 @@ export const SalesBillingPage: React.FC = () => {
                                   )
                                 )
                               }
-                              className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-right font-mono-num text-sm outline-none focus:border-[#C88A12]"
+                              className="w-28 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-right font-mono-num text-sm outline-none focus:border-[#C88A12]"
                             />
+                            {row.mode !== 'Cash' && row.mode !== URD_MODE && (
+                              <input
+                                type="text"
+                                placeholder="Ref / UTR"
+                                value={row.notes}
+                                onChange={(e) =>
+                                  setPayments((prev) => prev.map((p) => (p.id === row.id ? { ...p, notes: e.target.value } : p)))
+                                }
+                                className="w-24 rounded-lg border border-slate-300 px-2 py-2 text-xs outline-none focus:border-[#C88A12]"
+                              />
+                            )}
                             {idx > 0 && (
                               <button
                                 type="button"
@@ -1611,7 +1749,7 @@ export const SalesBillingPage: React.FC = () => {
                       onChange={(e) => setCollectMode(e.target.value as PaymentMode)}
                       className="mt-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-[#C88A12]"
                     >
-                      {enabledModes.map((m) => (
+                      {collectModes.map((m) => (
                         <option key={m} value={m}>
                           {m}
                         </option>
@@ -1906,7 +2044,7 @@ export const SalesBillingPage: React.FC = () => {
                             onChange={(e) => setReturnRefundMode(e.target.value as PaymentMode)}
                             className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-[#C88A12]"
                           >
-                            {enabledModes.map((m) => (
+                            {CASH_BANK_MODES.map((m) => (
                               <option key={m} value={m}>
                                 {m}
                               </option>

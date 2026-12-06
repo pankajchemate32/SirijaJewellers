@@ -114,6 +114,77 @@ export function calculateTaxBreakdown(
   };
 }
 
+/** Indian GSTIN: 2-digit state code, PAN (5 letters, 4 digits, 1 letter), entity no., 'Z', check char. */
+export const GSTIN_PATTERN = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+
+export function normalizeGstin(value: string): string {
+  return (value || '').replace(/\s+/g, '').toUpperCase();
+}
+
+/** GSTIN is optional: blank is fine, otherwise exactly 15 characters in the GSTIN format. */
+export function gstinError(value: string): string | null {
+  const g = normalizeGstin(value);
+  if (!g) return null;
+  if (g.length !== 15) return `GSTIN must be exactly 15 characters (you entered ${g.length}).`;
+  if (!GSTIN_PATTERN.test(g)) return 'GSTIN format is not valid. Example: 27AADCM8810F1Z1';
+  return null;
+}
+
+/** Indian PAN: 5 letters, 4 digits, 1 letter. */
+export const PAN_PATTERN = /^[A-Z]{5}[0-9]{4}[A-Z]$/;
+
+export interface TaxIdInfo {
+  kind: 'GSTIN' | 'PAN' | null;
+  gstin: string;
+  /** For a GSTIN this is the PAN inside it (characters 3 to 12). */
+  pan: string;
+  error: string | null;
+}
+
+/**
+ * The single "GSTIN / PAN" field: 15 characters = GSTIN, 10 characters = PAN, blank is fine.
+ * Returns both values so they can be stored in their own columns.
+ */
+export function parseTaxId(value: string): TaxIdInfo {
+  const v = normalizeGstin(value);
+  const none: TaxIdInfo = { kind: null, gstin: '', pan: '', error: null };
+  if (!v) return none;
+  if (v.length === 15) {
+    if (!GSTIN_PATTERN.test(v)) return { ...none, error: 'Not a valid GSTIN. Example: 27AADCM8810F1Z1' };
+    return { kind: 'GSTIN', gstin: v, pan: v.slice(2, 12), error: null };
+  }
+  if (v.length === 10) {
+    if (!PAN_PATTERN.test(v)) return { ...none, error: 'Not a valid PAN. Example: ABCDE1234F' };
+    return { kind: 'PAN', gstin: '', pan: v, error: null };
+  }
+  return {
+    ...none,
+    error: `Enter a 15-character GSTIN or a 10-character PAN (you entered ${v.length}).`,
+  };
+}
+
+/** Checks stored GSTIN + PAN values. A GSTIN always sets the PAN to the one inside it. */
+export function resolveTaxIds(
+  gstin: string | undefined,
+  pan: string | undefined
+): { gstin: string; pan: string; error: string | null } {
+  const g = normalizeGstin(gstin || '');
+  const p = normalizeGstin(pan || '');
+  if (g) {
+    const err = gstinError(g);
+    return err ? { gstin: '', pan: '', error: err } : { gstin: g, pan: g.slice(2, 12), error: null };
+  }
+  if (p && !PAN_PATTERN.test(p)) {
+    return { gstin: '', pan: '', error: 'PAN must be 10 characters, like ABCDE1234F.' };
+  }
+  return { gstin: '', pan: p, error: null };
+}
+
+/** What to show in the single "GSTIN / PAN" field for a saved customer. */
+export function taxIdOf(c: { gstin?: string; pan?: string }): string {
+  return c.gstin || c.pan || '';
+}
+
 export function buildWhatsAppInvoiceText(
   sale: Sale,
   items: SaleItem[],
@@ -125,6 +196,12 @@ export function buildWhatsAppInvoiceText(
     `Tax Invoice: *${sale.invoice_number}*`,
     `Date: ${formatDateDisplay(sale.sale_date)}`,
     `Customer: ${sale.customer_name}${sale.customer_mobile ? ` (${sale.customer_mobile})` : ''}`,
+    sale.customer_address ? `Address: ${sale.customer_address}` : '',
+    sale.customer_gstin
+      ? `Customer GSTIN: ${sale.customer_gstin}`
+      : sale.customer_pan
+        ? `Customer PAN: ${sale.customer_pan}`
+        : '',
     ``,
     `*Items Purchased:*`,
     ...items.map(

@@ -15,7 +15,9 @@ type ReportId =
   | 'customer_outstanding'
   | 'supplier_outstanding'
   | 'sales_returns'
-  | 'gross_margin';
+  | 'gross_margin'
+  | 'payment_modes'
+  | 'urd_usage';
 
 type DatePreset = 'today' | 'week' | 'month' | 'all' | 'custom';
 
@@ -30,6 +32,8 @@ const REPORT_LIST: { id: ReportId; label: string; usesDate: boolean }[] = [
   { id: 'supplier_outstanding', label: '8. Supplier Outstanding Report', usesDate: false },
   { id: 'sales_returns', label: '9. Sales Return Report', usesDate: true },
   { id: 'gross_margin', label: '10. Basic Gross Margin Report', usesDate: true },
+  { id: 'payment_modes', label: '11. Sales Payments by Mode', usesDate: true },
+  { id: 'urd_usage', label: '12. URD (Old Gold) Usage Report', usesDate: true },
 ];
 
 export const ReportsPage: React.FC = () => {
@@ -212,6 +216,61 @@ export const ReportsPage: React.FC = () => {
       ]);
       const dueTotal = round2(pendingPurchases.reduce((sum, p) => sum + p.balance_due, 0));
       summaryLines = [`Pending Supplier Bills: ${pendingPurchases.length}  |  Total Payable: ${formatINR(dueTotal)}`];
+    } else if (reportId === 'payment_modes') {
+      // One row per bill: how much was paid by each mode (each payment line is stored separately).
+      const sales = db.sales.filter((s) => inRange(s.sale_date));
+      const modeCols = ['Cash', 'Pine Labs Machine', 'Bank Transfer', 'URD (Old Gold)'] as const;
+      const totals = new Map<string, number>();
+      columns = ['Invoice No', 'Date', 'Customer', ...modeCols.map((m) => `${m} (INR)`), 'Other (INR)', 'Received (INR)', 'Balance (INR)'];
+      rows = sales.map((s) => {
+        const pays = db.payments.filter((p) => p.reference_type === 'sale' && p.reference_id === s.id);
+        const byMode = (m: string) => round2(pays.filter((p) => p.mode === m).reduce((sum, p) => sum + p.amount, 0));
+        const other = round2(pays.filter((p) => !(modeCols as readonly string[]).includes(p.mode)).reduce((sum, p) => sum + p.amount, 0));
+        modeCols.forEach((m) => totals.set(m, round2((totals.get(m) || 0) + byMode(m))));
+        totals.set('Other', round2((totals.get('Other') || 0) + other));
+        return [
+          s.invoice_number,
+          formatDateDisplay(s.sale_date),
+          s.customer_name,
+          ...modeCols.map((m) => formatINR(byMode(m))),
+          formatINR(other),
+          formatINR(s.amount_received),
+          formatINR(s.balance_due),
+        ];
+      });
+      summaryLines = [
+        [...modeCols, 'Other'].map((m) => `${m}: ${formatINR(totals.get(m) || 0)}`).join('  |  '),
+      ];
+      note = 'Payments collected later against a bill are included under the bill. "Other" = UPI / Card / Other on older bills.';
+    } else if (reportId === 'urd_usage') {
+      const saleById = new Map(db.sales.map((x) => [x.id, x]));
+      const billById = new Map(db.urd_bills.map((b) => [b.id, b]));
+      const adjustments = db.urd_adjustments.filter((a) => {
+        const sale = saleById.get(a.sale_id);
+        return inRange(sale ? sale.sale_date : a.created_at.slice(0, 10));
+      });
+      columns = ['URD No', 'URD Date', 'Customer', 'Used on Invoice', 'Invoice Date', 'Amount Used (INR)', 'URD Remaining (INR)'];
+      rows = adjustments.map((a) => {
+        const b = billById.get(a.urd_bill_id);
+        const sale = saleById.get(a.sale_id);
+        const used = db.urd_adjustments.filter((x) => x.urd_bill_id === a.urd_bill_id).reduce((sum, x) => sum + x.amount, 0);
+        return [
+          b?.urd_number || a.urd_bill_id,
+          b ? formatDateDisplay(b.urd_date) : '-',
+          b?.customer_name || '-',
+          sale?.invoice_number || a.sale_id,
+          sale ? formatDateDisplay(sale.sale_date) : '-',
+          formatINR(a.amount),
+          formatINR(b && b.status === 'active' ? Math.max(0, b.total_amount - used) : 0),
+        ];
+      });
+      const totalUsed = round2(adjustments.reduce((sum, a) => sum + a.amount, 0));
+      const open = round2(
+        db.urd_bills
+          .filter((b) => b.status === 'active')
+          .reduce((sum, b) => sum + b.total_amount, 0) - db.urd_adjustments.reduce((sum, a) => sum + a.amount, 0)
+      );
+      summaryLines = [`Adjustments: ${adjustments.length}  |  URD used: ${formatINR(totalUsed)}  |  Unused URD balance (all customers): ${formatINR(open)}`];
     } else if (reportId === 'sales_returns') {
       const rets = db.returns.filter((r) => inRange(r.return_date));
       columns = ['Return No', 'Date', 'Orig Invoice', 'Customer', 'Product', 'Serial No', 'Resolution', 'Stock Action', 'Refund / Credit (INR)'];
@@ -281,7 +340,7 @@ export const ReportsPage: React.FC = () => {
       return obj;
     });
     exportReportToExcel(
-      `SirijaJewellers_${reportId}_${todayISO()}.xlsx`,
+      `${(db.shop_settings.shop_name || 'Shop').replace(/[^A-Za-z0-9]+/g, '')}_${reportId}_${todayISO()}.xlsx`,
       reportData.title.replace(/^\d+\.\s*/, ''),
       objects
     );
@@ -295,7 +354,7 @@ export const ReportsPage: React.FC = () => {
       reportData.rows,
       reportData.summaryLines,
       db.shop_settings.shop_name,
-      `SirijaJewellers_${reportId}_${todayISO()}.pdf`
+      `${(db.shop_settings.shop_name || 'Shop').replace(/[^A-Za-z0-9]+/g, '')}_${reportId}_${todayISO()}.pdf`
     );
   };
 

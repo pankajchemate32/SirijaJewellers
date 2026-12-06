@@ -31,16 +31,24 @@ function fmtRs(val: number): string {
   })}`;
 }
 
+/** "GSTIN: ..." when the customer gave a GSTIN, otherwise "PAN: ...", otherwise ''. */
+function customerTaxIdLine(sale: Sale): string {
+  if (sale.customer_gstin) return `GSTIN: ${sale.customer_gstin}`;
+  if (sale.customer_pan) return `PAN: ${sale.customer_pan}`;
+  return '';
+}
+
 export function generateInvoicePdf(
   sale: Sale,
   items: SaleItem[],
   payments: Payment[],
   shop: ShopSettings,
   format: InvoiceFormat,
-  photos: InvoicePdfPhotos = new Map()
+  photos: InvoicePdfPhotos = new Map(),
+  logo?: PdfImage
 ): void {
   if (format === 'THERMAL') {
-    generateThermalInvoicePdf(sale, items, payments, shop, photos);
+    generateThermalInvoicePdf(sale, items, payments, shop, photos, logo);
     return;
   }
   // A photo column is added only when at least one line has a photo, so bills
@@ -51,22 +59,31 @@ export function generateInvoicePdf(
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
 
-  // Header
+  // Header (tenant logo on the left when the shop has one)
+  let hx = 14;
+  if (logo) {
+    const LOGO = 18; // mm
+    const ratio = logo.width / logo.height;
+    const w = ratio >= 1 ? LOGO : LOGO * ratio;
+    const h = ratio >= 1 ? LOGO / ratio : LOGO;
+    doc.addImage(logo.dataUrl, 'JPEG', 14, 11, w, h, undefined, 'FAST');
+    hx = 14 + w + 4;
+  }
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(16);
   doc.setTextColor(24, 24, 27);
-  doc.text(shop.shop_name, 14, 18);
+  doc.text(shop.shop_name, hx, 18);
 
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(82, 82, 91);
-  const addrLines = doc.splitTextToSize(shop.address || '', 110);
-  doc.text(addrLines, 14, 24);
+  const addrLines = doc.splitTextToSize(shop.address || '', 110 - (hx - 14));
+  doc.text(addrLines, hx, 24);
   const addrBottom = 24 + addrLines.length * 4.5;
-  doc.text(`Phone: ${shop.phone || '-'}  |  Email: ${shop.email || '-'}`, 14, addrBottom + 1);
+  doc.text(`Phone: ${shop.phone || '-'}  |  Email: ${shop.email || '-'}`, hx, addrBottom + 1);
   if (shop.gstin) {
     doc.setFont('helvetica', 'bold');
-    doc.text(`GSTIN: ${shop.gstin}`, 14, addrBottom + 6);
+    doc.text(`GSTIN: ${shop.gstin}`, hx, addrBottom + 6);
   }
 
   // Right Tax Invoice Box
@@ -105,29 +122,30 @@ export function generateInvoicePdf(
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(82, 82, 91);
-  const custMeta = [
-    sale.customer_mobile ? `Mobile: ${sale.customer_mobile}` : '',
-    sale.customer_gstin ? `GSTIN: ${sale.customer_gstin}` : '',
-  ]
-    .filter(Boolean)
-    .join('   |   ');
-  if (custMeta) {
-    doc.text(custMeta, 14, dividerY + 16.5);
+  let custY = dividerY + 11.5;
+  if (sale.customer_mobile) {
+    custY += 5;
+    doc.text(`Mobile: ${sale.customer_mobile}`, 14, custY);
   }
-
-  // Rate snapshot right side
-  doc.setFontSize(8.5);
-  doc.setTextColor(113, 113, 122);
-  doc.text(
-    `Bullion Rate on Invoice Date — Gold 999.9: Rs.${sale.gold_rate_snapshot}/g | Silver 999.9: Rs.${sale.silver_rate_snapshot}/g`,
-    pageWidth - 14,
-    dividerY + 16.5,
-    { align: 'right' }
-  );
+  if (sale.customer_address) {
+    const custAddr = doc.splitTextToSize(sale.customer_address.replace(/\s*\n\s*/g, ', '), pageWidth - 28) as string[];
+    custAddr.slice(0, 3).forEach((line) => {
+      custY += 4.5;
+      doc.text(line, 14, custY);
+    });
+  }
+  const custTaxId = customerTaxIdLine(sale);
+  if (custTaxId) {
+    custY += 5;
+    doc.setFont('helvetica', 'bold');
+    doc.setTextColor(24, 24, 27);
+    doc.text(custTaxId, 14, custY);
+    doc.setFont('helvetica', 'normal');
+  }
 
   // Line Items Table
   autoTable(doc, {
-    startY: dividerY + 22,
+    startY: Math.max(dividerY + 22, custY + 5.5),
     head: [
       [
         '#',
@@ -284,14 +302,25 @@ function generateThermalInvoicePdf(
   items: SaleItem[],
   payments: Payment[],
   shop: ShopSettings,
-  photos: InvoicePdfPhotos = new Map()
+  photos: InvoicePdfPhotos = new Map(),
+  logo?: PdfImage
 ): void {
   const THERMAL_PHOTO = 12; // mm
   const photoCount = items.filter((i) => photos.has(i.id)).length;
-  const heightMm = Math.max(150, 115 + items.length * 18 + photoCount * 4 + payments.length * 6);
+  const custAddress = (sale.customer_address || '').replace(/\s*\n\s*/g, ', ');
+  // Room for the customer's address (about 45 characters per line) and GSTIN.
+  const custExtraMm = (custAddress ? Math.ceil(custAddress.length / 40) * 3.5 + 2 : 0) + (customerTaxIdLine(sale) ? 3.5 : 0);
+  const heightMm = Math.max(150, (logo ? 14 : 0) + 115 + items.length * 18 + photoCount * 4 + payments.length * 6 + custExtraMm);
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [80, heightMm] });
   const center = 40;
   let y = 8;
+  if (logo) {
+    const ratio = Math.min(12 / logo.width, 12 / logo.height);
+    const w = logo.width * ratio;
+    const h = logo.height * ratio;
+    doc.addImage(logo.dataUrl, 'JPEG', center - w / 2, 4, w, h, undefined, 'FAST');
+    y = 4 + h + 4;
+  }
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);
@@ -331,6 +360,16 @@ function generateThermalInvoicePdf(
   y += 3.5;
   if (sale.customer_mobile) {
     doc.text(`Mob: ${sale.customer_mobile}`, 5, y);
+    y += 3.5;
+  }
+  if (custAddress) {
+    const custAddrLines = doc.splitTextToSize(`Addr: ${custAddress}`, 70) as string[];
+    doc.text(custAddrLines, 5, y);
+    y += custAddrLines.length * 3.2 + 0.3;
+  }
+  const custTaxIdLine = customerTaxIdLine(sale);
+  if (custTaxIdLine) {
+    doc.text(custTaxIdLine, 5, y);
     y += 3.5;
   }
 

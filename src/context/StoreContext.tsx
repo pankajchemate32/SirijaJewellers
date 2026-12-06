@@ -1,7 +1,36 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { createEmptyDatabase, createSeedDatabase } from '../data/seedData';
-import { isCloudMode, loadCloudDatabase, pushChanges, supabase } from '../lib/cloud';
+import {
+  isCloudMode,
+  loadCloudDatabase,
+  pushChanges,
+  reserveCloudSerials,
+  saAddTenantAdmin,
+  saListTenants,
+  saSaveTenant,
+  subscribeToTenant,
+  supabase,
+  TenantSummary,
+  whoAmI,
+} from '../lib/cloud';
 import { ChangeSet, diffDatabase, isEmptyChangeSet } from '../lib/changeset';
+import {
+  addLocalTenantAdmin,
+  findLocalLogin,
+  FIRST_TENANT_ID,
+  listLocalTenants,
+  loadLocalTenantDb,
+  localSuperAdmin,
+  localTenantAdmins,
+  readLocalSession,
+  saveLocalTenant,
+  saveLocalTenantDb,
+  upgradeDatabase,
+  writeLocalSession,
+} from '../lib/localTenants';
+import { Action, can, ROLE_LABELS } from '../lib/permissions';
+import { cleanPrefix, matchSerialRule, nextSerials } from '../lib/serials';
+import { allocateUrd, urdLineAmount, usedOnBill } from '../lib/urd';
 import { announcePhotosChanged, isValidBackupPhoto, photoBackend } from '../lib/photos';
 import {
   Customer,
@@ -17,8 +46,15 @@ import {
   Sale,
   SaleItem,
   SalesReturn,
+  SerialPrefixRule,
   ShopSettings,
   StockItem,
+  Store,
+  StoreTransfer,
+  UrdAdjustment,
+  UrdBill,
+  UrdBillItem,
+  URD_MODE,
   StockMovement,
   StockStatus,
   Supplier,
@@ -26,10 +62,8 @@ import {
   User,
   UserRole,
 } from '../types/database';
-import { calculateTaxBreakdown, createId, round2, todayISO } from '../utils/format';
+import { calculateTaxBreakdown, createId, resolveTaxIds, round2, todayISO } from '../utils/format';
 
-const STORAGE_KEY = 'sirija_db_v1';
-const AUTH_KEY = 'sirija_user_id_v1';
 
 export interface ToastMessage {
   id: string;
@@ -60,6 +94,8 @@ export interface SavePurchaseInput {
   attachment_name?: string;
   attachment_data_url?: string;
   confirmImmediately: boolean;
+  /** Store the stock is received into (defaults to the first active store). */
+  store_id?: string | null;
   items: PurchaseLineInput[];
 }
 
@@ -74,7 +110,32 @@ export interface SaleLineInput {
 export interface SplitPaymentInput {
   mode: PaymentMode;
   amount: number;
+  reference_no?: string;
   notes?: string;
+}
+
+export interface UrdLineInput {
+  description: string;
+  gross_weight: number;
+  net_weight: number;
+  purity: string;
+  rate_per_gram: number;
+  /** Optional: when not given, net weight x rate. */
+  amount?: number;
+}
+
+export interface SaveUrdBillInput {
+  customer_id: string;
+  urd_date: string;
+  notes: string;
+  items: UrdLineInput[];
+}
+
+export interface TenantAdminApi {
+  listTenants: () => Promise<TenantSummary[]>;
+  saveTenant: (t: { id?: string; code: string; name: string; active: boolean }) => Promise<{ ok: boolean; error?: string }>;
+  /** pin is used in Local Mode only; online the new Admin signs up with this email and picks a password. */
+  addTenantAdmin: (tenantId: string, name: string, email: string, pin: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface CreateSaleInput {
@@ -83,7 +144,10 @@ export interface CreateSaleInput {
   customer_name: string;
   customer_mobile: string;
   customer_gstin: string;
-  is_walk_in: boolean;
+  /** PAN from the GSTIN / PAN field ('' when blank). With a GSTIN the PAN inside it is used. */
+  customer_pan: string;
+  customer_address: string;
+  /** New customer only: true saves them to the customer list; false bills them as a one-off (walk-in). */
   save_new_customer?: boolean;
   tax_mode: TaxMode;
   gst_rate: number;
@@ -137,7 +201,7 @@ export interface MmtcImportResult {
 }
 
 /** Cloud (Supabase) connection status. Always 'ready' in Local Mode once signed in. */
-export type CloudStatus = 'loading' | 'signed_out' | 'needs_setup' | 'no_access' | 'ready';
+export type CloudStatus = 'loading' | 'signed_out' | 'no_access' | 'tenant_inactive' | 'ready';
 
 export interface SyncState {
   pending: number;
@@ -154,9 +218,14 @@ interface StoreContextValue {
   waitForSave: () => Promise<boolean>;
   cloudSignIn: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   cloudSignUp: (email: string, password: string) => Promise<{ ok: boolean; error?: string; info?: string }>;
-  cloudCreateShop: (ownerName: string) => Promise<{ ok: boolean; error?: string }>;
   reloadFromCloud: () => Promise<void>;
   currentUser: User | null;
+  /** True when the Super Admin (platform owner) is signed in: only the tenant area is shown. */
+  isSuperAdmin: boolean;
+  superAdminEmail: string | null;
+  tenantAdmin: TenantAdminApi;
+  /** Shortcut: may the signed-in user do this? */
+  allowed: (action: Action) => boolean;
   toasts: ToastMessage[];
   dismissToast: (id: string) => void;
   notify: (type: ToastMessage['type'], message: string) => void;
@@ -167,6 +236,7 @@ interface StoreContextValue {
   logout: () => void;
   addUser: (input: { name: string; email: string; role: UserRole; pin: string }) => { ok: boolean; error?: string };
   toggleUserActive: (userId: string) => void;
+  changeUserRole: (userId: string, role: UserRole) => { ok: boolean; error?: string };
 
   // Settings & Rates
   updateShopSettings: (patch: Partial<ShopSettings>) => { ok: boolean; error?: string };
@@ -192,11 +262,23 @@ interface StoreContextValue {
   importMmtcStock: (
     rows: MmtcImportRowInput[],
     supplierId: string | null,
-    purchaseDate: string
+    purchaseDate: string,
+    storeId?: string | null
   ) => MmtcImportResult;
 
-  // Inventory
+  // Inventory & stores
   adjustStockStatus: (stockId: string, newStatus: StockStatus, notes: string) => { ok: boolean; error?: string };
+  saveStore: (input: { id?: string; code: string; name: string; address: string; active: boolean }) => { ok: boolean; error?: string };
+  moveStockToStore: (stockIds: string[], toStoreId: string, notes: string) => { ok: boolean; error?: string; moved?: number };
+
+  // Purchase serial number rules
+  saveSerialRule: (input: Omit<SerialPrefixRule, 'id' | 'created_at' | 'updated_at'> & { id?: string }) => { ok: boolean; error?: string };
+  /** Hands out the next serial numbers for a supplier's rule ([] when no rule matches). */
+  reserveSerials: (supplierId: string, count: number) => Promise<{ ok: boolean; serials: string[]; error?: string }>;
+
+  // URD (old gold)
+  saveUrdBill: (input: SaveUrdBillInput) => { ok: boolean; error?: string; bill?: UrdBill };
+  cancelUrdBill: (billId: string, reason: string) => { ok: boolean; error?: string };
 
   // Suppliers & Purchases
   saveSupplier: (input: Omit<Supplier, 'id' | 'created_at' | 'updated_at'> & { id?: string }) => {
@@ -236,35 +318,33 @@ interface StoreContextValue {
 
 const StoreContext = createContext<StoreContextValue | null>(null);
 
-function loadInitialDb(): DatabaseState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as DatabaseState;
-      if (parsed && Array.isArray(parsed.products) && parsed.shop_settings) {
-        return parsed;
-      }
-    }
-  } catch (err) {
-    console.error('Failed to read local storage DB, loading seed data:', err);
-  }
-  return createSeedDatabase();
+const sessionAtStart = isCloudMode ? null : readLocalSession();
+
+function initialLocalDb(): DatabaseState {
+  if (isCloudMode) return createEmptyDatabase();
+  if (sessionAtStart?.kind === 'user') return loadLocalTenantDb(sessionAtStart.tenantId);
+  if (sessionAtStart?.kind === 'super') return createEmptyDatabase();
+  return loadLocalTenantDb(FIRST_TENANT_ID);
 }
 
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [db, setDbState] = useState<DatabaseState>(() => (isCloudMode ? createEmptyDatabase() : loadInitialDb()));
+  const [db, setDbState] = useState<DatabaseState>(initialLocalDb);
   const dbRef = useRef<DatabaseState>(db);
-  const [currentUserId, setCurrentUserId] = useState<string | null>(() => {
-    if (isCloudMode) return null;
-    const saved = localStorage.getItem(AUTH_KEY);
-    if (!saved || saved === 'SIGNED_OUT') return null;
-    return saved;
-  });
+  // Local Mode: which tenant's browser storage `db` belongs to. Online the database decides the tenant.
+  const tenantIdRef = useRef<string | null>(
+    isCloudMode ? null : sessionAtStart?.kind === 'user' ? sessionAtStart.tenantId : sessionAtStart?.kind === 'super' ? null : FIRST_TENANT_ID
+  );
+  const [currentUserId, setCurrentUserId] = useState<string | null>(() =>
+    sessionAtStart?.kind === 'user' ? sessionAtStart.userId : null
+  );
+  const [isSuperAdmin, setIsSuperAdmin] = useState<boolean>(() => !isCloudMode && sessionAtStart?.kind === 'super' && !!localSuperAdmin);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   // ---- Cloud (Supabase) state ----
   const [cloudStatus, setCloudStatus] = useState<CloudStatus>(isCloudMode ? 'loading' : 'ready');
   const [cloudEmail, setCloudEmail] = useState<string | null>(null);
+  const [cloudTenantId, setCloudTenantId] = useState<string | null>(null);
+  const cloudRoleRef = useRef<UserRole | null>(null);
   const [syncState, setSyncState] = useState<SyncState>({ pending: 0, error: null });
   const queueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingRef = useRef(0);
@@ -296,16 +376,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const reloadFromCloud = useCallback(async () => {
-    if (!supabase) return;
+    if (!supabase || !cloudRoleRef.current) return;
     try {
-      const loaded = await loadCloudDatabase(supabase);
-      if (pendingRef.current > 0) return; // a newer save is on its way; next refresh will catch up
+      const loaded = await loadCloudDatabase(supabase, cloudRoleRef.current);
+      if (pendingRef.current > 0) return; // a newer save is on its way; the next refresh will catch up
       if (loaded) {
         replaceDb(loaded);
-        setCloudStatus((s) => (s === 'loading' || s === 'needs_setup' ? 'ready' : s));
+        setCloudStatus((s) => (s === 'loading' ? 'ready' : s));
       } else {
+        // The tenant has no settings row: only possible if it was set up by hand.
         replaceDb(createEmptyDatabase());
-        setCloudStatus('needs_setup');
+        setCloudStatus('no_access');
       }
     } catch (err) {
       console.error(err);
@@ -345,20 +426,53 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const clearSyncError = () => setSyncState((s) => ({ ...s, error: null }));
 
-  // Sign-in session tracking (Cloud Mode)
+  // Sign-in session tracking (Cloud Mode): the database says who the login is (whoami).
   useEffect(() => {
     if (!supabase) return;
     let cancelled = false;
     const apply = async (email: string | null) => {
       if (cancelled) return;
       setCloudEmail(email);
+      setIsSuperAdmin(false);
+      setCurrentUserId(null);
+      setCloudTenantId(null);
+      cloudRoleRef.current = null;
       if (!email) {
         replaceDb(createEmptyDatabase());
         setCloudStatus('signed_out');
         return;
       }
       setCloudStatus('loading');
-      await reloadFromCloud();
+      try {
+        const me = await whoAmI(supabase!);
+        if (cancelled) return;
+        if (me.super_admin) {
+          replaceDb(createEmptyDatabase());
+          setIsSuperAdmin(true);
+          setCloudStatus('ready');
+          return;
+        }
+        if (!me.user_id || !me.role || !me.tenant_id) {
+          replaceDb(createEmptyDatabase());
+          setCloudStatus('no_access');
+          return;
+        }
+        if (!me.tenant_active) {
+          replaceDb(createEmptyDatabase());
+          setCloudStatus('tenant_inactive');
+          return;
+        }
+        cloudRoleRef.current = me.role;
+        setCloudTenantId(me.tenant_id);
+        await reloadFromCloud();
+        if (cancelled) return;
+        setCurrentUserId(me.user_id);
+        setCloudStatus('ready');
+      } catch (err) {
+        console.error(err);
+        setSyncState((s) => ({ ...s, error: `Could not check your login: ${(err as Error).message}` }));
+        setCloudStatus('no_access');
+      }
     };
     supabase.auth.getSession().then(({ data }) => apply(data.session?.user.email ?? null));
     const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
@@ -370,65 +484,84 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, [reloadFromCloud]);
 
-  // Keep counters in sync with other devices: refresh on focus and every minute when idle.
+  // Live updates: another counter of the same shop saved something -> refresh (debounced).
   useEffect(() => {
-    if (!supabase || cloudStatus !== 'ready') return;
+    if (!supabase || cloudStatus !== 'ready' || !cloudTenantId || !cloudRoleRef.current) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (pendingRef.current === 0) reloadFromCloud();
+        else schedule();
+      }, 600);
+    };
+    const unsubscribe = subscribeToTenant(supabase, cloudTenantId, cloudRoleRef.current, schedule);
+    // Safety net if the live connection drops: refresh on focus and every 5 minutes.
     const refresh = () => {
       if (pendingRef.current === 0 && document.visibilityState === 'visible') reloadFromCloud();
     };
     window.addEventListener('focus', refresh);
-    const timer = window.setInterval(refresh, 60_000);
+    const interval = window.setInterval(refresh, 300_000);
     return () => {
+      unsubscribe();
+      window.clearTimeout(timer);
       window.removeEventListener('focus', refresh);
-      window.clearInterval(timer);
+      window.clearInterval(interval);
     };
-  }, [cloudStatus, reloadFromCloud]);
-
-  // Match the signed-in email to a shop user (owner / staff)
-  useEffect(() => {
-    if (!isCloudMode || !cloudEmail || cloudStatus === 'loading' || cloudStatus === 'signed_out') return;
-    if (cloudStatus === 'needs_setup') {
-      setCurrentUserId(null);
-      return;
-    }
-    const match = db.users.find((u) => u.active && u.email.toLowerCase() === cloudEmail.toLowerCase());
-    setCurrentUserId(match?.id ?? null);
-    setCloudStatus(match ? 'ready' : 'no_access');
-  }, [db.users, cloudEmail, cloudStatus]);
+  }, [cloudStatus, cloudTenantId, reloadFromCloud]);
 
   const cloudSignIn = async (email: string, password: string) => {
     if (!supabase) return { ok: false, error: 'Cloud database is not configured.' };
     const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-    if (error) return { ok: false, error: error.message };
+    if (error) {
+      if (/not confirmed/i.test(error.message)) {
+        return { ok: false, error: 'This login is not set up yet. Choose "First time here? Set your password" below.' };
+      }
+      if (/invalid login credentials/i.test(error.message)) {
+        return {
+          ok: false,
+          error: 'Wrong email or password. First time here? Choose "Set your password" below.',
+        };
+      }
+      return { ok: false, error: error.message };
+    }
     return { ok: true };
   };
 
+  /**
+   * First time: a person whose email the Admin added sets a password and is signed in
+   * straight away. No confirmation email: the jwms-set-password Edge Function creates
+   * the login already confirmed, only for emails listed as active users of an active shop.
+   */
   const cloudSignUp = async (email: string, password: string) => {
     if (!supabase) return { ok: false, error: 'Cloud database is not configured.' };
-    if (password.length < 6) return { ok: false, error: 'Password must be at least 6 characters.' };
-    const { data, error } = await supabase.auth.signUp({ email: email.trim(), password });
-    if (error) return { ok: false, error: error.message };
-    if (!data.session) {
-      return { ok: true, info: 'Account created. Please open the confirmation email, then sign in.' };
+    if (password.length < 8) return { ok: false, error: 'Password must be at least 8 characters.' };
+    const { error } = await supabase.functions.invoke('jwms-set-password', {
+      body: { email: email.trim(), password },
+    });
+    if (error) {
+      let message = 'Could not set the password. Please try again.';
+      const context = (error as { context?: Response }).context;
+      if (context && typeof context.json === 'function') {
+        try {
+          const body = (await context.json()) as { error?: string };
+          if (body?.error) message = body.error;
+        } catch {
+          // keep the general message
+        }
+      } else if (/failed to send|fetch|not found/i.test(error.message)) {
+        message = 'Password set-up is not installed on the server yet (Edge Function jwms-set-password). Please contact your Admin.';
+      }
+      return { ok: false, error: message };
     }
-    return { ok: true };
+    return cloudSignIn(email, password);
   };
 
-  const cloudCreateShop = async (ownerName: string) => {
-    if (!supabase) return { ok: false, error: 'Cloud database is not configured.' };
-    const { data, error } = await supabase.rpc('bootstrap_owner', { p_name: ownerName });
-    if (error) return { ok: false, error: error.message };
-    await reloadFromCloud();
-    if (data !== 'owner') {
-      return { ok: false, error: 'This shop already has an owner. Ask the owner to add your email in Settings.' };
-    }
-    return { ok: true };
-  };
-
+  // Local Mode: keep this tenant's data in the browser.
   useEffect(() => {
-    if (isCloudMode) return;
+    if (isCloudMode || !tenantIdRef.current) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+      saveLocalTenantDb(tenantIdRef.current, db);
     } catch (err) {
       console.error('Failed to persist local DB:', err);
     }
@@ -436,17 +569,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   useEffect(() => {
     if (isCloudMode) return;
-    if (currentUserId) {
-      localStorage.setItem(AUTH_KEY, currentUserId);
-    } else {
-      localStorage.setItem(AUTH_KEY, 'SIGNED_OUT');
-    }
-  }, [currentUserId]);
+    if (isSuperAdmin) writeLocalSession({ kind: 'super' });
+    else if (currentUserId && tenantIdRef.current) writeLocalSession({ kind: 'user', tenantId: tenantIdRef.current, userId: currentUserId });
+    else writeLocalSession(null);
+  }, [currentUserId, isSuperAdmin]);
 
   const currentUser = useMemo(() => {
     if (!currentUserId) return null;
     return db.users.find((u) => u.id === currentUserId && u.active) || null;
   }, [db.users, currentUserId]);
+
+  const role = currentUser?.role ?? null;
+  const allowed = (action: Action) => can(role, action);
+  const denied = (what: string) => ({ ok: false as const, error: `Your role (${role ? ROLE_LABELS[role] : 'none'}) cannot ${what}.` });
 
   const notify = (type: ToastMessage['type'], message: string) => {
     const id = createId('toast');
@@ -469,16 +604,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return matching[0]?.rate_per_gram || (metal === 'Gold' ? 7900 : 98);
   };
 
+  /** Local Mode sign-in: email + PIN, looked up in every tenant (and the Super Admin from .env.local). */
   const loginWithCredentials = (emailOrId: string, pin: string) => {
     const q = emailOrId.trim().toLowerCase();
-    const user = db.users.find(
-      (u) => u.active && (u.email.toLowerCase() === q || u.id === emailOrId) && u.pin === pin.trim()
-    );
-    if (!user) {
-      return { ok: false, error: 'Invalid email or 4-digit PIN. Please check and try again.' };
+    if (localSuperAdmin && q === localSuperAdmin.email && pin.trim() === localSuperAdmin.pin) {
+      tenantIdRef.current = null;
+      replaceDb(createEmptyDatabase());
+      setCurrentUserId(null);
+      setIsSuperAdmin(true);
+      notify('success', 'Signed in as Super Admin');
+      return { ok: true };
     }
-    setCurrentUserId(user.id);
-    notify('success', `Signed in as ${user.name} (${user.role === 'owner' ? 'Owner' : 'Staff'})`);
+    const found = findLocalLogin(q, pin);
+    if (!found) {
+      return { ok: false, error: 'Invalid email or PIN. Please check and try again.' };
+    }
+    const tenantDb = loadLocalTenantDb(found.tenantId);
+    tenantIdRef.current = found.tenantId;
+    replaceDb(tenantDb);
+    setIsSuperAdmin(false);
+    setCurrentUserId(found.userId);
+    const user = tenantDb.users.find((u) => u.id === found.userId)!;
+    notify('success', `Signed in as ${user.name} (${ROLE_LABELS[user.role]})`);
     return { ok: true };
   };
 
@@ -486,18 +633,55 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const user = db.users.find((u) => u.id === userId && u.active);
     if (user) {
       setCurrentUserId(user.id);
-      notify('info', `Switched account to ${user.name} (${user.role === 'owner' ? 'Owner' : 'Staff'})`);
+      notify('info', `Switched account to ${user.name} (${ROLE_LABELS[user.role]})`);
     }
   };
 
   const logout = () => {
     setCurrentUserId(null);
-    if (supabase) supabase.auth.signOut();
+    setIsSuperAdmin(false);
+    if (supabase) {
+      supabase.auth.signOut();
+    } else if (!tenantIdRef.current) {
+      // Local Mode, after the Super Admin signs out: show the first tenant's sample logins again.
+      tenantIdRef.current = FIRST_TENANT_ID;
+      replaceDb(loadLocalTenantDb(FIRST_TENANT_ID));
+    }
+  };
+
+  const tenantAdmin: TenantAdminApi = {
+    listTenants: async () => {
+      if (supabase) return saListTenants(supabase);
+      return listLocalTenants().map((t) => ({ ...t, admins: localTenantAdmins(t.id) }));
+    },
+    saveTenant: async (t) => {
+      try {
+        if (supabase) {
+          await saSaveTenant(supabase, t);
+          return { ok: true };
+        }
+        return saveLocalTenant(t);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+    addTenantAdmin: async (tenantId, name, email, pin) => {
+      try {
+        if (supabase) {
+          await saAddTenantAdmin(supabase, tenantId, name.trim(), email.trim().toLowerCase());
+          return { ok: true };
+        }
+        return addLocalTenantAdmin(tenantId, name, email, pin);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
   };
 
   const addUser = (input: { name: string; email: string; role: UserRole; pin: string }) => {
-    if (currentUser?.role !== 'owner') {
-      return { ok: false, error: 'Only an Owner can manage staff accounts.' };
+    if (!allowed('users.manage')) return denied('manage users');
+    if (input.role === 'admin' && !allowed('users.manageAdmins')) {
+      return { ok: false, error: 'Only an Admin can create another Admin.' };
     }
     const email = input.email.trim().toLowerCase();
     if (!input.name.trim() || !email || (!isCloudMode && input.pin.trim().length < 4)) {
@@ -508,6 +692,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     if (db.users.some((u) => u.email.toLowerCase() === email)) {
       return { ok: false, error: 'A user with this email already exists.' };
+    }
+    if (!isCloudMode && localSuperAdmin?.email === email) {
+      return { ok: false, error: 'This email cannot be used for a shop user.' };
     }
     const now = new Date().toISOString();
     const newUser: User = {
@@ -521,17 +708,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updated_at: now,
     };
     setDb((prev) => ({ ...prev, users: [...prev.users, newUser] }));
-    notify('success', `Added ${newUser.name} (${newUser.role})`);
+    notify('success', `Added ${newUser.name} (${ROLE_LABELS[newUser.role]})`);
     return { ok: true };
   };
 
   const toggleUserActive = (userId: string) => {
-    if (currentUser?.role !== 'owner') {
-      notify('error', 'Only an Owner can change user status.');
+    if (!allowed('users.manage') || !currentUser) {
+      notify('error', 'Your role cannot change user status.');
       return;
     }
     if (userId === currentUser.id) {
       notify('error', 'You cannot deactivate your own active account.');
+      return;
+    }
+    const target = db.users.find((u) => u.id === userId);
+    if (target?.role === 'admin' && !allowed('users.manageAdmins')) {
+      notify('error', 'Only an Admin can change an Admin account.');
       return;
     }
     setDb((prev) => ({
@@ -542,9 +734,25 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }));
   };
 
+  const changeUserRole = (userId: string, newRole: UserRole) => {
+    if (!allowed('users.manage') || !currentUser) return denied('manage users');
+    if (userId === currentUser.id) return { ok: false, error: 'You cannot change your own role.' };
+    const target = db.users.find((u) => u.id === userId);
+    if (!target) return { ok: false, error: 'User not found.' };
+    if ((target.role === 'admin' || newRole === 'admin') && !allowed('users.manageAdmins')) {
+      return { ok: false, error: 'Only an Admin can give or remove the Admin role.' };
+    }
+    setDb((prev) => ({
+      ...prev,
+      users: prev.users.map((u) => (u.id === userId ? { ...u, role: newRole, updated_at: new Date().toISOString() } : u)),
+    }));
+    notify('success', `${target.name} is now ${ROLE_LABELS[newRole]}.`);
+    return { ok: true };
+  };
+
   const updateShopSettings = (patch: Partial<ShopSettings>) => {
-    if (currentUser?.role !== 'owner') {
-      return { ok: false, error: 'Only an Owner can update shop and tax configuration.' };
+    if (!allowed('settings.edit')) {
+      return { ok: false, error: 'Only an Admin can change application settings.' };
     }
     setDb((prev) => ({
       ...prev,
@@ -558,6 +766,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true };
   };
 
+
   const recordMetalRate = (input: {
     metal: MetalType;
     purity: string;
@@ -565,6 +774,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     effective_at: string;
     notes: string;
   }) => {
+    if (!allowed('rates.edit')) return denied('update metal rates');
     if (input.rate_per_gram <= 0) {
       return { ok: false, error: 'Rate per gram must be greater than zero.' };
     }
@@ -605,15 +815,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         announcePhotosChanged();
       }
     };
-    if (currentUser?.role !== 'owner') {
-      notify('error', 'Only an Owner can replace shop data.');
+    if (!allowed('data.replace') || !currentUser) {
+      notify('error', 'Only an Admin can replace shop data.');
       return;
     }
     if (supabase) {
       const keepUsers = dbRef.current.users;
       (async () => {
         await queueRef.current;
-        const { error } = await supabase.rpc('reset_business_data');
+        const { error } = await supabase.rpc('jwms_reset_business_data');
         if (error) {
           notify('error', `Could not clear old data: ${error.message}`);
           return;
@@ -635,7 +845,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .clearAll()
       .catch((err) => console.warn('Could not clear old photos', err))
       .then(restorePhotos);
-    if (!dataset.users.some((u) => u.id === currentUser.id)) setCurrentUserId(dataset.users.find((u) => u.role === 'owner')?.id ?? null);
+    if (!dataset.users.some((u) => u.id === currentUser.id)) setCurrentUserId(dataset.users.find((u) => u.role === 'admin')?.id ?? null);
     notify('info', `${label} loaded.`);
   };
 
@@ -646,13 +856,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!data || typeof data !== 'object' || !data.shop_settings || !Array.isArray(data.products) || !Array.isArray(data.stock_items)) {
       return { ok: false, error: 'This file is not a Sirija Jewellers backup.' };
     }
-    const blank = createEmptyDatabase();
     // Photos travel in the backup file next to the tables, but are stored separately.
     const { item_photos: _photos, ...tables } = data as DatabaseState & { item_photos?: unknown };
-    const merged = { ...blank, ...tables } as DatabaseState;
-    for (const key of Object.keys(blank) as (keyof DatabaseState)[]) {
-      if (Array.isArray(blank[key]) && !Array.isArray(merged[key])) (merged as unknown as Record<string, unknown>)[key] = [];
-    }
+    // Older backups: roles, stores, URD tables and payment modes are brought up to date.
+    const merged = upgradeDatabase(tables as DatabaseState);
     loadDataset(merged, 'Backup', (raw as { item_photos?: unknown }).item_photos);
     return { ok: true };
   };
@@ -774,9 +981,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const importMmtcStock = (
     rows: MmtcImportRowInput[],
     supplierId: string | null,
-    purchaseDate: string
+    purchaseDate: string,
+    storeId: string | null = null
   ): MmtcImportResult => {
     const now = new Date().toISOString();
+    const receivingStore = storeId || defaultStoreId();
     const batchId = createId('imp');
     const batchRef = `IMP-${todayISO().replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`;
 
@@ -855,6 +1064,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         status: 'Available',
         sale_id: null,
         sale_item_id: null,
+        store_id: receivingStore,
         notes: `Imported via ${batchRef}`,
         created_at: now,
         updated_at: now,
@@ -911,8 +1121,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const adjustStockStatus = (stockId: string, newStatus: StockStatus, notes: string) => {
-    if (currentUser?.role !== 'owner') {
-      return { ok: false, error: 'Only an Owner can manually adjust stock status.' };
+    if (!allowed('stock.adjust')) {
+      return { ok: false, error: 'Only an Admin or Manager can manually adjust stock status.' };
     }
     const item = db.stock_items.find((s) => s.id === stockId);
     if (!item) return { ok: false, error: 'Stock item not found.' };
@@ -991,6 +1201,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const savePurchase = (input: SavePurchaseInput) => {
+    if (!allowed('purchase.create')) return denied('create purchase bills');
+    const receivingStore = input.store_id || defaultStoreId();
+    if (input.confirmImmediately && receivingStore && !db.stores.some((st) => st.id === receivingStore && st.active)) {
+      return { ok: false, error: 'Choose an active store to receive the stock into.' };
+    }
     const supplier = db.suppliers.find((s) => s.id === input.supplier_id);
     if (!supplier) return { ok: false, error: 'Please select a valid supplier.' };
     if (!input.supplier_invoice_number.trim()) {
@@ -1106,6 +1321,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             status: 'Available',
             sale_id: null,
             sale_item_id: null,
+            store_id: receivingStore,
             notes: `Invoice ${input.supplier_invoice_number.trim()}`,
             created_at: now,
             updated_at: now,
@@ -1224,8 +1440,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const reverseCompletedPurchase = (purchaseId: string, reason: string) => {
-    if (currentUser?.role !== 'owner') {
-      return { ok: false, error: 'Only an Owner can reverse a completed purchase.' };
+    if (!allowed('purchase.reverse')) {
+      return { ok: false, error: 'Only an Admin or Manager can reverse a completed purchase.' };
     }
     if (!reason.trim()) {
       return { ok: false, error: 'A reversal reason is mandatory.' };
@@ -1344,6 +1560,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!input.name.trim() || !input.mobile.trim()) {
       return { ok: false, error: 'Customer name and mobile number are required.' };
     }
+    if (!input.id && !input.address.trim()) {
+      return { ok: false, error: 'Customer address is required.' };
+    }
+    const taxIds = resolveTaxIds(input.gstin, input.pan);
+    if (taxIds.error) return { ok: false, error: taxIds.error };
     const now = new Date().toISOString();
     let saved: Customer;
     if (input.id) {
@@ -1354,7 +1575,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ...input,
         name: input.name.trim(),
         mobile: input.mobile.trim(),
-        gstin: input.gstin.trim().toUpperCase(),
+        address: input.address.trim(),
+        gstin: taxIds.gstin,
+        pan: taxIds.pan,
         updated_at: now,
       };
       setDb((prev) => ({
@@ -1368,7 +1591,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         name: input.name.trim(),
         mobile: input.mobile.trim(),
         address: input.address.trim(),
-        gstin: input.gstin.trim().toUpperCase(),
+        gstin: taxIds.gstin,
+        pan: taxIds.pan,
         created_at: now,
         updated_at: now,
       };
@@ -1379,6 +1603,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const createSale = (input: CreateSaleInput) => {
+    if (!allowed('sale.create')) return denied('create sales bills');
     if (!input.items.length) {
       return { ok: false, error: 'Add at least one available coin or bar to create an invoice.' };
     }
@@ -1405,25 +1630,58 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const now = new Date().toISOString();
     let resolvedCustomerId = input.customer_id;
     let newCustomerRecord: Customer | null = null;
-    const customerName = input.is_walk_in
-      ? input.customer_name.trim() || 'Walk-in Customer'
-      : input.customer_name.trim();
-
-    if (!input.is_walk_in && !customerName) {
-      return { ok: false, error: 'Enter customer name or switch to Walk-in Customer.' };
+    let updatedCustomerRecord: Customer | null = null;
+    const taxIds = resolveTaxIds(input.customer_gstin, input.customer_pan);
+    if (taxIds.error) return { ok: false, error: `Customer ${taxIds.error}` };
+    const customerGstin = taxIds.gstin;
+    const customerPan = taxIds.pan;
+    const customerAddress = input.customer_address.trim();
+    const customerMobile = input.customer_mobile.trim();
+    const existingCustomer = resolvedCustomerId
+      ? db.customers.find((c) => c.id === resolvedCustomerId) || null
+      : null;
+    if (resolvedCustomerId && !existingCustomer) {
+      return { ok: false, error: 'Selected customer could not be found.' };
     }
+    const savingNew = !existingCustomer && !!input.save_new_customer;
+    // Not saved and not an existing customer = a one-off (walk-in) bill.
+    const isWalkIn = !existingCustomer && !savingNew;
+    const customerName = input.customer_name.trim() || (isWalkIn ? 'Walk-in Customer' : '');
 
-    if (!input.is_walk_in && !resolvedCustomerId && input.save_new_customer && input.customer_mobile.trim()) {
+    if (savingNew) {
+      if (!customerName || !customerMobile || !customerAddress) {
+        return {
+          ok: false,
+          error: 'To save a new customer, enter name, mobile and address (or untick Save for a one-off bill).',
+        };
+      }
       newCustomerRecord = {
         id: createId('cust'),
         name: customerName,
-        mobile: input.customer_mobile.trim(),
-        address: '',
-        gstin: input.customer_gstin.trim().toUpperCase(),
+        mobile: customerMobile,
+        address: customerAddress,
+        gstin: customerGstin,
+        pan: customerPan,
         created_at: now,
         updated_at: now,
       };
       resolvedCustomerId = newCustomerRecord.id;
+    } else if (existingCustomer) {
+      if (!customerName) return { ok: false, error: 'Enter customer name.' };
+      // Address / GSTIN / PAN filled in or corrected while billing are kept on the customer too.
+      if (
+        existingCustomer.address !== customerAddress ||
+        existingCustomer.gstin !== customerGstin ||
+        (existingCustomer.pan || '') !== customerPan
+      ) {
+        updatedCustomerRecord = {
+          ...existingCustomer,
+          address: customerAddress,
+          gstin: customerGstin,
+          pan: customerPan,
+          updated_at: now,
+        };
+      }
     }
 
     const saleId = createId('sale');
@@ -1495,9 +1753,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const tax = calculateTaxBreakdown(taxableTotal, input.gst_rate, input.tax_mode);
-    const validPayments = input.payments
+    const positive = input.payments
       .filter((p) => p.amount > 0)
       .map((p) => ({ ...p, amount: round2(p.amount) }));
+    // All URD (old gold) lines of the bill become one payment line, split over the customer's URD bills.
+    const urdTotal = round2(positive.filter((p) => p.mode === URD_MODE).reduce((sum, p) => sum + p.amount, 0));
+    const validPayments: SplitPaymentInput[] = positive.filter((p) => p.mode !== URD_MODE);
+    let urdAllocations: { urd_bill_id: string; amount: number }[] = [];
+    if (urdTotal > 0) {
+      if (!existingCustomer) {
+        return { ok: false, error: 'URD (Old Gold) can only be used for a saved customer who has URD bills.' };
+      }
+      const alloc = allocateUrd(existingCustomer.id, urdTotal, db.urd_bills, db.urd_adjustments);
+      if (!alloc.ok) return { ok: false, error: alloc.error };
+      urdAllocations = alloc.allocations;
+      validPayments.unshift({ mode: URD_MODE, amount: urdTotal, notes: 'URD (old gold) adjusted' });
+    }
     const totalReceived = round2(validPayments.reduce((sum, p) => sum + p.amount, 0));
 
     if (totalReceived > round2(tax.grandTotal + 0.05)) {
@@ -1517,9 +1788,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       sale_date: input.sale_date || todayISO(),
       customer_id: resolvedCustomerId,
       customer_name: customerName,
-      customer_mobile: input.customer_mobile.trim(),
-      customer_gstin: input.customer_gstin.trim().toUpperCase(),
-      is_walk_in: input.is_walk_in,
+      customer_mobile: customerMobile,
+      customer_gstin: customerGstin,
+      customer_pan: customerPan,
+      customer_address: customerAddress,
+      is_walk_in: isWalkIn,
       tax_mode: input.tax_mode,
       subtotal,
       discount_total: discountTotal,
@@ -1551,17 +1824,36 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       payment_date: sale.sale_date,
       mode: p.mode,
       amount: p.amount,
+      reference_no: p.reference_no?.trim() || '',
       notes: p.notes?.trim() || `Invoice ${invoiceNumber}`,
       created_by: actorName,
       created_at: now,
     }));
+    const urdPayment = paymentRecords.find((p) => p.mode === URD_MODE);
+    const urdAdjustments: UrdAdjustment[] = urdPayment
+      ? urdAllocations.map((a) => ({
+          id: createId('urda'),
+          urd_bill_id: a.urd_bill_id,
+          sale_id: saleId,
+          payment_id: urdPayment.id,
+          customer_id: resolvedCustomerId!,
+          amount: a.amount,
+          created_by: actorName,
+          created_at: now,
+        }))
+      : [];
 
     setDb((prev) => ({
       ...prev,
-      customers: newCustomerRecord ? [newCustomerRecord, ...prev.customers] : prev.customers,
+      customers: newCustomerRecord
+        ? [newCustomerRecord, ...prev.customers]
+        : updatedCustomerRecord
+          ? prev.customers.map((c) => (c.id === updatedCustomerRecord!.id ? updatedCustomerRecord! : c))
+          : prev.customers,
       sales: [sale, ...prev.sales],
       sale_items: [...saleItems, ...prev.sale_items],
       payments: [...paymentRecords, ...prev.payments],
+      urd_adjustments: urdAdjustments.length ? [...urdAdjustments, ...prev.urd_adjustments] : prev.urd_adjustments,
       stock_items: prev.stock_items.map((s) =>
         stockSaleItemMap.has(s.id)
           ? {
@@ -1592,11 +1884,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     date: string,
     notes: string
   ) => {
+    if (!allowed('sale.create')) return denied('collect payments on sales bills');
     const sale = db.sales.find((s) => s.id === saleId);
     if (!sale) return { ok: false, error: 'Invoice not found.' };
     const cleanAmount = round2(amount);
     if (cleanAmount <= 0 || cleanAmount > round2(sale.balance_due + 0.01)) {
       return { ok: false, error: 'Payment amount must be greater than 0 and not exceed balance due.' };
+    }
+    let urdAllocations: { urd_bill_id: string; amount: number }[] = [];
+    if (mode === URD_MODE) {
+      if (!sale.customer_id) return { ok: false, error: 'URD (Old Gold) can only be used for a saved customer.' };
+      const alloc = allocateUrd(sale.customer_id, cleanAmount, db.urd_bills, db.urd_adjustments);
+      if (!alloc.ok) return { ok: false, error: alloc.error };
+      urdAllocations = alloc.allocations;
     }
     const now = new Date().toISOString();
     const newReceived = round2(sale.amount_received + cleanAmount);
@@ -1615,6 +1915,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       created_by: actorName,
       created_at: now,
     };
+    const urdAdjustments: UrdAdjustment[] = urdAllocations.map((a) => ({
+      id: createId('urda'),
+      urd_bill_id: a.urd_bill_id,
+      sale_id: sale.id,
+      payment_id: payment.id,
+      customer_id: sale.customer_id!,
+      amount: a.amount,
+      created_by: actorName,
+      created_at: now,
+    }));
 
     setDb((prev) => ({
       ...prev,
@@ -1630,12 +1940,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : s
       ),
       payments: [payment, ...prev.payments],
+      urd_adjustments: urdAdjustments.length ? [...urdAdjustments, ...prev.urd_adjustments] : prev.urd_adjustments,
     }));
     notify('success', `Received ₹${cleanAmount.toLocaleString('en-IN')} against ${sale.invoice_number}.`);
     return { ok: true };
   };
 
   const processReturn = (input: ProcessReturnInput) => {
+    if (!allowed('sale.create')) return denied('process sales returns');
+    if (input.refund_mode === URD_MODE && input.refund_amount > 0) {
+      return { ok: false, error: 'Refunds are paid by Cash, Pine Labs Machine or Bank Transfer, not URD.' };
+    }
     const sale = db.sales.find((s) => s.id === input.sale_id);
     if (!sale) return { ok: false, error: 'Original sales invoice not found.' };
 
@@ -1763,6 +2078,216 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return { ok: true, salesReturn };
   };
 
+  // ---------------------------------------------------------------------
+  // Stores
+  // ---------------------------------------------------------------------
+
+  /** The store new stock goes to when none is chosen: the first active store. */
+  function defaultStoreId(): string | null {
+    return db.stores.find((st) => st.active)?.id ?? null;
+  }
+
+  const saveStore = (input: { id?: string; code: string; name: string; address: string; active: boolean }) => {
+    if (!allowed('stores.manage')) return denied('manage stores');
+    const code = input.code.trim().toUpperCase();
+    const name = input.name.trim();
+    if (!code || !name) return { ok: false, error: 'Store code and name are required.' };
+    if (db.stores.some((st) => st.code.toUpperCase() === code && st.id !== input.id)) {
+      return { ok: false, error: `Store code "${code}" already exists.` };
+    }
+    const now = new Date().toISOString();
+    if (input.id) {
+      const existing = db.stores.find((st) => st.id === input.id);
+      if (!existing) return { ok: false, error: 'Store not found.' };
+      if (!input.active && existing.active && db.stores.filter((st) => st.active).length <= 1) {
+        return { ok: false, error: 'At least one store must stay active.' };
+      }
+      const saved: Store = { ...existing, code, name, address: input.address.trim(), active: input.active, updated_at: now };
+      setDb((prev) => ({ ...prev, stores: prev.stores.map((st) => (st.id === saved.id ? saved : st)) }));
+      notify('success', `Store ${saved.name} saved.`);
+      return { ok: true };
+    }
+    const saved: Store = { id: createId('store'), code, name, address: input.address.trim(), active: input.active, created_at: now, updated_at: now };
+    setDb((prev) => ({ ...prev, stores: [...prev.stores, saved] }));
+    notify('success', `Store ${saved.name} added.`);
+    return { ok: true };
+  };
+
+  const moveStockToStore = (stockIds: string[], toStoreId: string, notes: string) => {
+    if (!allowed('stock.move')) return denied('move stock between stores');
+    const target = db.stores.find((st) => st.id === toStoreId);
+    if (!target || !target.active) return { ok: false, error: 'Choose an active store.' };
+    const ids = new Set(stockIds);
+    const items = db.stock_items.filter((s) => ids.has(s.id));
+    if (!items.length) return { ok: false, error: 'Select at least one item.' };
+    const sold = items.filter((s) => s.status === 'Sold');
+    if (sold.length) return { ok: false, error: `${sold.length} selected item(s) are sold and cannot be moved.` };
+    const moving = items.filter((s) => s.store_id !== toStoreId);
+    if (!moving.length) return { ok: false, error: `All selected items are already in ${target.name}.` };
+    const now = new Date().toISOString();
+    const transfers: StoreTransfer[] = moving.map((s) => ({
+      id: createId('xfer'),
+      stock_item_id: s.id,
+      serial_number: s.serial_number,
+      from_store_id: s.store_id,
+      to_store_id: toStoreId,
+      notes: notes.trim(),
+      moved_by: actorName,
+      created_at: now,
+    }));
+    const movingIds = new Set(moving.map((s) => s.id));
+    setDb((prev) => ({
+      ...prev,
+      stock_items: prev.stock_items.map((s) => (movingIds.has(s.id) ? { ...s, store_id: toStoreId, updated_at: now } : s)),
+      store_transfers: [...transfers, ...prev.store_transfers],
+    }));
+    notify('success', `Moved ${moving.length} item(s) to ${target.name}.`);
+    return { ok: true, moved: moving.length };
+  };
+
+  // ---------------------------------------------------------------------
+  // Purchase serial number rules
+  // ---------------------------------------------------------------------
+
+  const saveSerialRule = (input: Omit<SerialPrefixRule, 'id' | 'created_at' | 'updated_at'> & { id?: string }) => {
+    if (!allowed('settings.edit')) return { ok: false, error: 'Only an Admin can change serial number rules.' };
+    const prefix = cleanPrefix(input.prefix);
+    const match = input.match_text.trim();
+    const digits = Math.round(Number(input.digits));
+    if (!prefix) return { ok: false, error: 'Prefix is required.' };
+    if (!(digits >= 1 && digits <= 12)) return { ok: false, error: 'Digits must be between 1 and 12.' };
+    if (input.active && db.serial_prefix_rules.some((r) => r.active && r.id !== input.id && r.match_text.trim().toUpperCase() === match.toUpperCase())) {
+      return { ok: false, error: match ? `An active rule for "${match}" already exists.` : 'An active default rule already exists.' };
+    }
+    const now = new Date().toISOString();
+    const existing = input.id ? db.serial_prefix_rules.find((r) => r.id === input.id) : undefined;
+    const saved: SerialPrefixRule = {
+      id: existing?.id || createId('spr'),
+      match_text: match,
+      prefix,
+      digits,
+      priority: Math.round(Number(input.priority) || 1),
+      active: input.active,
+      created_at: existing?.created_at || now,
+      updated_at: now,
+    };
+    setDb((prev) => ({
+      ...prev,
+      serial_prefix_rules: existing
+        ? prev.serial_prefix_rules.map((r) => (r.id === saved.id ? saved : r))
+        : [...prev.serial_prefix_rules, saved],
+    }));
+    notify('success', 'Serial number rule saved.');
+    return { ok: true };
+  };
+
+  const reserveSerials = async (supplierId: string, count: number) => {
+    if (!allowed('purchase.create')) return { ok: false, serials: [], error: 'Your role cannot create purchase bills.' };
+    const supplier = dbRef.current.suppliers.find((s) => s.id === supplierId);
+    if (!supplier) return { ok: false, serials: [], error: 'Select a supplier first.' };
+    const rule = matchSerialRule(dbRef.current.serial_prefix_rules, supplier.name);
+    if (!rule || count <= 0) return { ok: true, serials: [] };
+    if (supabase) {
+      try {
+        return { ok: true, serials: await reserveCloudSerials(supabase, supplierId, count) };
+      } catch (err) {
+        return { ok: false, serials: [], error: (err as Error).message };
+      }
+    }
+    // Local Mode: one counter per prefix in this tenant's browser data.
+    const counter = dbRef.current.serial_counters.find((c) => c.prefix === rule.prefix);
+    const last = counter?.last_value ?? 0;
+    const serials = nextSerials(rule.prefix, last, count, rule.digits);
+    setDb((prev) => ({
+      ...prev,
+      serial_counters: counter
+        ? prev.serial_counters.map((c) => (c.prefix === rule.prefix ? { ...c, last_value: last + count } : c))
+        : [...prev.serial_counters, { id: rule.prefix, prefix: rule.prefix, last_value: last + count }],
+    }));
+    return { ok: true, serials };
+  };
+
+  // ---------------------------------------------------------------------
+  // URD (old gold)
+  // ---------------------------------------------------------------------
+
+  const saveUrdBill = (input: SaveUrdBillInput) => {
+    if (!allowed('urd.create')) return denied('create URD bills');
+    const customer = db.customers.find((c) => c.id === input.customer_id);
+    if (!customer) return { ok: false, error: 'Select the customer who is handing over the old gold.' };
+    if (!input.items.length) return { ok: false, error: 'Add at least one old gold item.' };
+    const now = new Date().toISOString();
+    const billId = createId('urd');
+    const items: UrdBillItem[] = [];
+    for (let i = 0; i < input.items.length; i++) {
+      const line = input.items[i];
+      const gross = Number(line.gross_weight);
+      const net = Number(line.net_weight);
+      const rate = Number(line.rate_per_gram);
+      if (!line.description.trim()) return { ok: false, error: `Line ${i + 1}: enter the item description.` };
+      if (!(gross > 0) || !(net > 0)) return { ok: false, error: `Line ${i + 1}: gross and net weight must be more than 0.` };
+      if (net > gross + 0.0005) return { ok: false, error: `Line ${i + 1}: net weight cannot be more than gross weight.` };
+      if (!(rate > 0)) return { ok: false, error: `Line ${i + 1}: rate must be more than 0.` };
+      const amount = line.amount !== undefined && line.amount > 0 ? round2(line.amount) : urdLineAmount(net, rate);
+      if (!(amount > 0)) return { ok: false, error: `Line ${i + 1}: amount must be more than 0.` };
+      items.push({
+        id: createId('urdi'),
+        urd_bill_id: billId,
+        description: line.description.trim(),
+        gross_weight: Math.round(gross * 1000) / 1000,
+        net_weight: Math.round(net * 1000) / 1000,
+        purity: line.purity.trim(),
+        rate_per_gram: round2(rate),
+        amount,
+        created_at: now,
+      });
+    }
+    const year = (input.urd_date || todayISO()).slice(0, 4);
+    const bill: UrdBill = {
+      id: billId,
+      urd_number: `URD-${year}-${String(db.next_urd_seq).padStart(4, '0')}`,
+      customer_id: customer.id,
+      customer_name: customer.name,
+      customer_mobile: customer.mobile,
+      urd_date: input.urd_date || todayISO(),
+      notes: input.notes.trim(),
+      total_amount: round2(items.reduce((s, it) => s + it.amount, 0)),
+      status: 'active',
+      created_by: actorName,
+      created_at: now,
+      updated_at: now,
+    };
+    setDb((prev) => ({
+      ...prev,
+      urd_bills: [bill, ...prev.urd_bills],
+      urd_bill_items: [...items, ...prev.urd_bill_items],
+      next_urd_seq: prev.next_urd_seq + 1,
+    }));
+    if (!isCloudMode) notify('success', `URD bill ${bill.urd_number} saved: ${customer.name} has ₹${bill.total_amount.toLocaleString('en-IN')} more URD balance.`);
+    return { ok: true, bill };
+  };
+
+  const cancelUrdBill = (billId: string, reason: string) => {
+    if (!allowed('urd.cancel')) return { ok: false, error: 'Only an Admin or Manager can cancel a URD bill.' };
+    const bill = db.urd_bills.find((b) => b.id === billId);
+    if (!bill) return { ok: false, error: 'URD bill not found.' };
+    if (bill.status !== 'active') return { ok: false, error: 'This URD bill is already cancelled.' };
+    if (usedOnBill(bill.id, db.urd_adjustments) > 0) {
+      return { ok: false, error: 'Part of this URD bill has already been used on a sales bill, so it cannot be cancelled.' };
+    }
+    if (!reason.trim()) return { ok: false, error: 'Enter a reason for cancelling.' };
+    const now = new Date().toISOString();
+    setDb((prev) => ({
+      ...prev,
+      urd_bills: prev.urd_bills.map((b) =>
+        b.id === billId ? { ...b, status: 'cancelled', cancel_reason: reason.trim(), updated_at: now } : b
+      ),
+    }));
+    notify('info', `URD bill ${bill.urd_number} cancelled.`);
+    return { ok: true };
+  };
+
+
   return (
     <StoreContext.Provider
       value={{
@@ -1775,9 +2300,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         waitForSave,
         cloudSignIn,
         cloudSignUp,
-        cloudCreateShop,
         reloadFromCloud,
         currentUser,
+        isSuperAdmin,
+        superAdminEmail: isCloudMode ? (isSuperAdmin ? cloudEmail : null) : isSuperAdmin ? localSuperAdmin?.email ?? null : null,
+        tenantAdmin,
+        allowed,
         toasts,
         dismissToast,
         notify,
@@ -1786,6 +2314,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         logout,
         addUser,
         toggleUserActive,
+        changeUserRole,
         updateShopSettings,
         recordMetalRate,
         getLatestRate,
@@ -1796,6 +2325,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         importProducts,
         importMmtcStock,
         adjustStockStatus,
+        saveStore,
+        moveStockToStore,
+        saveSerialRule,
+        reserveSerials,
+        saveUrdBill,
+        cancelUrdBill,
         saveSupplier,
         savePurchase,
         deleteDraftPurchase,

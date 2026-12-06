@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  ArrowRightLeft,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -30,7 +31,7 @@ import {
   todayISO,
 } from '../utils/format';
 
-type InventoryTab = 'units' | 'summary' | 'products' | 'import' | 'movements';
+type InventoryTab = 'units' | 'summary' | 'products' | 'import' | 'movements' | 'transfers';
 
 export const InventoryPage: React.FC = () => {
   const {
@@ -41,9 +42,15 @@ export const InventoryPage: React.FC = () => {
     importMmtcStock,
     importProducts,
     adjustStockStatus,
+    moveStockToStore,
+    allowed,
     notify,
     waitForSave,
   } = useStore();
+  const canAdjust = allowed('stock.adjust');
+  const canMove = allowed('stock.move');
+  const activeStores = db.stores.filter((st) => st.active);
+  const storeName = (id: string | null) => (id ? db.stores.find((st) => st.id === id)?.name || 'Unknown store' : 'No store');
   const { saveCompressed, removePhoto } = usePhotos();
   const [productImport, setProductImport] = useState<ParsedProductRow[] | null>(null);
 
@@ -56,6 +63,10 @@ export const InventoryPage: React.FC = () => {
   const [adjustingStockId, setAdjustingStockId] = useState<string | null>(null);
   const [adjustTargetStatus, setAdjustTargetStatus] = useState<StockStatus>('Damaged');
   const [adjustNotes, setAdjustNotes] = useState('');
+  const [storeFilter, setStoreFilter] = useState<string>('ALL');
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkStoreId, setBulkStoreId] = useState('');
+  const [transferSearch, setTransferSearch] = useState('');
 
   // Product Master Inline Form
   const [showProductForm, setShowProductForm] = useState(false);
@@ -90,6 +101,7 @@ export const InventoryPage: React.FC = () => {
     db.suppliers.find((s) => s.supplier_type === 'MMTC')?.id || db.suppliers[0]?.id || ''
   );
   const [importDate, setImportDate] = useState(todayISO());
+  const [importStoreId, setImportStoreId] = useState<string>(db.stores.find((st) => st.active)?.id || '');
   const [preview, setPreview] = useState<ParsedWorkbookPreview | null>(null);
   const [importLoading, setImportLoading] = useState(false);
   const [importError, setImportError] = useState('');
@@ -144,6 +156,7 @@ export const InventoryPage: React.FC = () => {
       const prod = productById.get(st.product_id);
       if (statusFilter !== 'ALL' && st.status !== statusFilter) return false;
       if (metalFilter !== 'ALL' && prod?.metal !== metalFilter) return false;
+      if (storeFilter !== 'ALL' && (st.store_id || '') !== storeFilter) return false;
       if (!q) return true;
       return (
         st.id.toLowerCase().includes(q) ||
@@ -155,7 +168,37 @@ export const InventoryPage: React.FC = () => {
         (prod ? String(prod.weight_grams).includes(q) : false)
       );
     });
-  }, [db.stock_items, productById, search, metalFilter, statusFilter]);
+  }, [db.stock_items, productById, search, metalFilter, statusFilter, storeFilter]);
+
+  const movable = filteredStock.filter((st) => st.status !== 'Sold');
+  const allMovableSelected = movable.length > 0 && movable.every((st) => selected.has(st.id));
+  const toggleSelected = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const handleBulkMove = () => {
+    if (!bulkStoreId) {
+      notify('error', 'Choose the store to move the selected items to.');
+      return;
+    }
+    const res = moveStockToStore([...selected], bulkStoreId, 'Bulk move from inventory list');
+    if (!res.ok) notify('error', res.error || 'Could not move the items.');
+    else setSelected(new Set());
+  };
+
+  const filteredTransfers = useMemo(() => {
+    const q = transferSearch.trim().toLowerCase();
+    return db.store_transfers.filter(
+      (t) =>
+        !q ||
+        t.serial_number.toLowerCase().includes(q) ||
+        t.stock_item_id.toLowerCase().includes(q) ||
+        t.moved_by.toLowerCase().includes(q)
+    );
+  }, [db.store_transfers, transferSearch]);
 
   // Product-wise & Weight-wise summaries
   const summaries = useMemo(() => {
@@ -311,7 +354,8 @@ export const InventoryPage: React.FC = () => {
     const result = importMmtcStock(
       validAndDupRows,
       importSupplierId || null,
-      importDate
+      importDate,
+      importStoreId || null
     );
     const errorCount = preview.rows.filter((r) => r.status === 'error').length;
     setImportResult({
@@ -377,6 +421,7 @@ export const InventoryPage: React.FC = () => {
               { id: 'products', label: 'Product Master' },
               { id: 'import', label: 'MMTC Excel Import' },
               { id: 'movements', label: 'Stock Movements' },
+              { id: 'transfers', label: 'Store Transfers' },
             ] as { id: InventoryTab; label: string }[]
           ).map((t) => (
             <button
@@ -441,13 +486,71 @@ export const InventoryPage: React.FC = () => {
                 <option value="Damaged">Damaged</option>
                 <option value="ALL">All Statuses</option>
               </select>
+
+              <select
+                value={storeFilter}
+                onChange={(e) => setStoreFilter(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 outline-none focus:border-[#C88A12]"
+                aria-label="Filter by store"
+              >
+                <option value="ALL">All Stores</option>
+                {db.stores.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.name}
+                    {st.active ? '' : ' (inactive)'}
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
+
+          {canMove && selected.size > 0 && (
+            <div className="flex flex-wrap items-center gap-3 border-b border-amber-200 bg-amber-50/60 px-5 py-3 text-sm">
+              <ArrowRightLeft className="h-4 w-4 text-[#B4780C]" />
+              <span className="font-semibold text-slate-800">{selected.size} selected</span>
+              <span className="text-slate-600">Move to</span>
+              <select
+                value={bulkStoreId}
+                onChange={(e) => setBulkStoreId(e.target.value)}
+                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm"
+              >
+                <option value="">Choose store…</option>
+                {activeStores.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleBulkMove}
+                className="rounded-lg bg-[#C88A12] px-4 py-2 text-sm font-semibold text-white hover:bg-[#AE750B]"
+              >
+                Move
+              </button>
+              <button type="button" onClick={() => setSelected(new Set())} className="text-xs text-slate-500 hover:text-slate-900">
+                Clear selection
+              </button>
+            </div>
+          )}
 
           <div className="overflow-x-auto">
             <table className="w-full min-w-[920px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                  {canMove && (
+                    <th className="w-10 pl-5 py-3.5">
+                      <input
+                        type="checkbox"
+                        aria-label="Select all movable items"
+                        checked={allMovableSelected}
+                        onChange={() =>
+                          setSelected(allMovableSelected ? new Set() : new Set(movable.map((st) => st.id)))
+                        }
+                        className="accent-[#C88A12]"
+                      />
+                    </th>
+                  )}
                   <th className="px-5 py-3.5">Stock ID</th>
                   <th className="px-4 py-3.5">Product / SKU</th>
                   <th className="px-4 py-3.5">Certificate / Serial No.</th>
@@ -455,14 +558,15 @@ export const InventoryPage: React.FC = () => {
                   <th className="px-4 py-3.5">Supplier / Date</th>
                   <th className="px-4 py-3.5 text-right">Purchase Cost</th>
                   <th className="px-4 py-3.5">Status</th>
-                  {currentUser?.role === 'owner' && <th className="px-5 py-3.5 text-right">Action</th>}
+                  <th className="px-4 py-3.5">Store</th>
+                  {canAdjust && <th className="px-5 py-3.5 text-right">Action</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredStock.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={currentUser?.role === 'owner' ? 8 : 7}
+                      colSpan={8 + (canAdjust ? 1 : 0) + (canMove ? 1 : 0)}
                       className="px-5 py-12 text-center text-sm text-slate-500"
                     >
                       No stock units match your search filter.
@@ -472,7 +576,20 @@ export const InventoryPage: React.FC = () => {
                   filteredStock.map((st) => {
                     const prod = productById.get(st.product_id);
                     return (
-                      <tr key={st.id} className="hover:bg-amber-50/30">
+                      <tr key={st.id} className={`hover:bg-amber-50/30 ${selected.has(st.id) ? 'bg-amber-50/50' : ''}`}>
+                        {canMove && (
+                          <td className="pl-5 py-3.5">
+                            {st.status !== 'Sold' && (
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${st.serial_number}`}
+                                checked={selected.has(st.id)}
+                                onChange={() => toggleSelected(st.id)}
+                                className="accent-[#C88A12]"
+                              />
+                            )}
+                          </td>
+                        )}
                         <td className="px-5 py-3.5 font-mono-num text-xs font-medium text-slate-500">
                           {st.id}
                         </td>
@@ -545,7 +662,31 @@ export const InventoryPage: React.FC = () => {
                             </div>
                           )}
                         </td>
-                        {currentUser?.role === 'owner' && (
+                        <td className="px-4 py-3.5 text-xs">
+                          {canMove && st.status !== 'Sold' ? (
+                            <select
+                              value={st.store_id || ''}
+                              onChange={(e) => {
+                                const res = moveStockToStore([st.id], e.target.value, 'Changed from inventory list');
+                                if (!res.ok) notify('error', res.error || 'Could not move the item.');
+                              }}
+                              aria-label={`Store of ${st.serial_number}`}
+                              className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs"
+                            >
+                              {!st.store_id && <option value="">No store</option>}
+                              {db.stores
+                                .filter((x) => x.active || x.id === st.store_id)
+                                .map((x) => (
+                                  <option key={x.id} value={x.id}>
+                                    {x.name}
+                                  </option>
+                                ))}
+                            </select>
+                          ) : (
+                            <span className="text-slate-600">{storeName(st.store_id)}</span>
+                          )}
+                        </td>
+                        {canAdjust && (
                           <td className="px-5 py-3.5 text-right text-xs font-semibold">
                             {st.status === 'Available' && (
                               <button
@@ -1125,6 +1266,21 @@ export const InventoryPage: React.FC = () => {
               </div>
 
               <div>
+                <label className="block text-xs font-semibold text-slate-700">Receive Into Store</label>
+                <select
+                  value={importStoreId}
+                  onChange={(e) => setImportStoreId(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm outline-none focus:border-[#C88A12]"
+                >
+                  {activeStores.map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
                 <label className="block text-xs font-semibold text-slate-700">Upload Excel File</label>
                 <label className="mt-1 flex cursor-pointer items-center justify-center gap-2 rounded-lg border-2 border-dashed border-amber-400 bg-amber-50/70 px-4 py-2.5 text-sm font-semibold text-amber-900 transition-colors hover:bg-amber-100/70">
                   <FileSpreadsheet className="h-4 w-4 text-[#B4780C]" />
@@ -1324,6 +1480,64 @@ export const InventoryPage: React.FC = () => {
                     </td>
                   </tr>
                 ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'transfers' && (
+        <div className="rounded-xl border border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-6 py-4">
+            <div className="flex items-center gap-2">
+              <ArrowRightLeft className="h-4 w-4 text-[#C88A12]" />
+              <h2 className="font-display text-base font-bold text-slate-900">Store Transfer History</h2>
+            </div>
+            <div className="relative w-full max-w-xs">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+              <input
+                value={transferSearch}
+                onChange={(e) => setTransferSearch(e.target.value)}
+                placeholder="Search serial, stock ID or user…"
+                className="w-full rounded-lg border border-slate-300 bg-slate-50 py-2 pl-9 pr-3 text-sm outline-none focus:border-[#C88A12] focus:bg-white"
+              />
+            </div>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[760px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
+                  <th className="px-5 py-3.5">When</th>
+                  <th className="px-4 py-3.5">Stock ID / Serial</th>
+                  <th className="px-4 py-3.5">From</th>
+                  <th className="px-4 py-3.5">To</th>
+                  <th className="px-5 py-3.5">By &amp; Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredTransfers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-5 py-12 text-center text-sm text-slate-500">
+                      No store transfers yet.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredTransfers.map((t) => (
+                    <tr key={t.id} className="hover:bg-slate-50/70">
+                      <td className="px-5 py-3.5 font-mono-num text-xs text-slate-500 whitespace-nowrap">{formatDateTimeDisplay(t.created_at)}</td>
+                      <td className="px-4 py-3.5">
+                        <div className="font-mono-num font-semibold text-slate-900">{t.serial_number}</div>
+                        <div className="font-mono-num text-xs text-slate-500">{t.stock_item_id}</div>
+                      </td>
+                      <td className="px-4 py-3.5 text-slate-700">{storeName(t.from_store_id)}</td>
+                      <td className="px-4 py-3.5 font-semibold text-slate-900">{storeName(t.to_store_id)}</td>
+                      <td className="px-5 py-3.5 text-sm text-slate-600">
+                        <div>{t.moved_by}</div>
+                        {t.notes && <div className="text-xs text-slate-400">{t.notes}</div>}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

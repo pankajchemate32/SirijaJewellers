@@ -14,7 +14,8 @@ import {
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useStore } from '../context/StoreContext';
-import { PaymentMode, Purchase, TaxMode } from '../types/database';
+import { matchSerialRule } from '../lib/serials';
+import { CASH_BANK_MODES, PaymentMode, Purchase, TaxMode } from '../types/database';
 import {
   calculateTaxBreakdown,
   formatDateDisplay,
@@ -42,6 +43,8 @@ export const PurchasesPage: React.FC = () => {
     deleteDraftPurchase,
     reverseCompletedPurchase,
     recordPurchasePayment,
+    reserveSerials,
+    allowed,
   } = useStore();
 
   const [mode, setMode] = useState<'list' | 'form'>('list');
@@ -63,6 +66,10 @@ export const PurchasesPage: React.FC = () => {
   const [attachmentDataUrl, setAttachmentDataUrl] = useState<string | undefined>(undefined);
   const [lines, setLines] = useState<DraftLine[]>([]);
   const [formError, setFormError] = useState('');
+  const [storeId, setStoreId] = useState<string>(db.stores.find((st) => st.active)?.id || '');
+  const [saving, setSaving] = useState(false);
+  const selectedSupplier = db.suppliers.find((s) => s.id === supplierId);
+  const serialRule = selectedSupplier ? matchSerialRule(db.serial_prefix_rules, selectedSupplier.name) : null;
 
   // Reversal & Payment State
   const [reversingPurchase, setReversingPurchase] = useState<Purchase | null>(null);
@@ -130,6 +137,7 @@ export const PurchasesPage: React.FC = () => {
     setAttachmentDataUrl(undefined);
     setLines([createEmptyLine()]);
     setFormError('');
+    setStoreId(db.stores.find((st) => st.active)?.id || '');
     setMode('form');
   };
 
@@ -224,9 +232,35 @@ export const PurchasesPage: React.FC = () => {
     return { subtotal, discountTotal, taxableTotal, ...tax, paid, balance };
   }, [lines, productById, gstRate, taxMode, payInFull, amountPaid]);
 
-  const submitPurchase = (confirmImmediately: boolean) => {
+  const submitPurchase = async (confirmImmediately: boolean) => {
+    if (saving) return;
     setFormError('');
+    let finalLines = lines;
+    // Supplier with a serial number rule: blank serials get the next numbers (e.g. ABC-000123) on confirm.
+    if (confirmImmediately && serialRule) {
+      const missing = lines.map((l) => Math.max(0, l.quantity - parseSerials(l.serialText).length));
+      const total = missing.reduce((a, b) => a + b, 0);
+      if (total > 0) {
+        setSaving(true);
+        const res = await reserveSerials(supplierId, total);
+        setSaving(false);
+        if (!res.ok) {
+          setFormError(res.error || 'Could not get serial numbers. Please try again.');
+          return;
+        }
+        let next = 0;
+        finalLines = lines.map((l, i) => {
+          if (!missing[i]) return l;
+          const added = res.serials.slice(next, next + missing[i]);
+          next += missing[i];
+          return { ...l, serialText: [...parseSerials(l.serialText), ...added].join(', ') };
+        });
+        // Keep the numbers on screen, so they are not lost if the save is refused.
+        setLines(finalLines);
+      }
+    }
     const res = savePurchase({
+      store_id: storeId || null,
       id: editingId,
       supplier_id: supplierId,
       supplier_invoice_number: supplierInvNo,
@@ -239,7 +273,7 @@ export const PurchasesPage: React.FC = () => {
       attachment_name: attachmentName,
       attachment_data_url: attachmentDataUrl,
       confirmImmediately,
-      items: lines.map((l) => ({
+      items: finalLines.map((l) => ({
         product_id: l.product_id,
         quantity: l.quantity,
         rate_per_gram: l.rate_per_gram,
@@ -444,7 +478,7 @@ export const PurchasesPage: React.FC = () => {
                   onChange={(e) => setPayMode(e.target.value as PaymentMode)}
                   className="mt-1 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-[#C88A12]"
                 >
-                  {db.shop_settings.enabled_payment_modes.map((m) => (
+                  {CASH_BANK_MODES.map((m) => (
                     <option key={m} value={m}>
                       {m}
                     </option>
@@ -593,7 +627,7 @@ export const PurchasesPage: React.FC = () => {
                                   Pay Due
                                 </button>
                               )}
-                              {currentUser?.role === 'owner' && (
+                              {allowed('purchase.reverse') && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -639,7 +673,7 @@ export const PurchasesPage: React.FC = () => {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
             <div>
               <label className="block text-xs font-semibold text-slate-700">Supplier *</label>
               <select
@@ -652,6 +686,32 @@ export const PurchasesPage: React.FC = () => {
                     {s.name} ({s.supplier_type})
                   </option>
                 ))}
+              </select>
+              <p className="mt-1 text-[11px] text-slate-500">
+                {serialRule ? (
+                  <>
+                    Serial numbers: <span className="font-mono-num font-semibold text-[#8A5E0B]">{serialRule.prefix}…</span> given
+                    automatically on confirm
+                  </>
+                ) : (
+                  'Serial numbers: type them in'
+                )}
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700">Receive Into Store *</label>
+              <select
+                value={storeId}
+                onChange={(e) => setStoreId(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-[#C88A12]"
+              >
+                {db.stores
+                  .filter((st) => st.active)
+                  .map((st) => (
+                    <option key={st.id} value={st.id}>
+                      {st.name}
+                    </option>
+                  ))}
               </select>
             </div>
             <div>
@@ -860,14 +920,21 @@ export const PurchasesPage: React.FC = () => {
                           </span>
                           )
                         </label>
-                        <button
-                          type="button"
-                          onClick={() => autoGenerateSerials(line.key)}
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-[#B47A0E] hover:underline"
-                        >
-                          <Wand2 className="h-3.5 w-3.5" />
-                          <span>Auto-fill serials</span>
-                        </button>
+                        {serialRule ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#B47A0E]">
+                            <Wand2 className="h-3.5 w-3.5" />
+                            Leave blank: {serialRule.prefix} numbers on confirm
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => autoGenerateSerials(line.key)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-[#B47A0E] hover:underline"
+                          >
+                            <Wand2 className="h-3.5 w-3.5" />
+                            <span>Auto-fill serials</span>
+                          </button>
+                        )}
                       </div>
                       <input
                         type="text"
@@ -879,7 +946,7 @@ export const PurchasesPage: React.FC = () => {
                             )
                           )
                         }
-                        placeholder="MP-AU5-260201, MP-AU5-260202"
+                        placeholder={serialRule ? `Auto: ${serialRule.prefix}… (or type your own)` : 'MP-AU5-260201, MP-AU5-260202'}
                         className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono-num text-xs text-slate-900 outline-none focus:border-[#C88A12]"
                       />
                     </div>
@@ -937,7 +1004,7 @@ export const PurchasesPage: React.FC = () => {
                     onChange={(e) => setPaymentMode(e.target.value as PaymentMode)}
                     className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-[#C88A12]"
                   >
-                    {db.shop_settings.enabled_payment_modes.map((m) => (
+                    {CASH_BANK_MODES.map((m) => (
                       <option key={m} value={m}>
                         {m}
                       </option>
@@ -1043,15 +1110,16 @@ export const PurchasesPage: React.FC = () => {
             <button
               type="button"
               onClick={() => submitPurchase(true)}
-              className="rounded-lg bg-[#C88A12] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#AE750B]"
+              disabled={saving}
+              className="rounded-lg bg-[#C88A12] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#AE750B] disabled:opacity-60"
             >
-              Confirm Purchase &amp; Add Stock
+              {saving ? 'Getting serial numbers…' : 'Confirm Purchase & Add Stock'}
             </button>
           </div>
         </div>
       )}
 
-      {/* Controlled Purchase Reversal Dialog (Owner Only) */}
+      {/* Controlled Purchase Reversal Dialog (Admin / Manager) */}
       <ConfirmDialog
         open={Boolean(reversingPurchase)}
         title={`Reverse Completed Purchase ${reversingPurchase?.purchase_number || ''}`}
