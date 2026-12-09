@@ -2447,7 +2447,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!(gross > 0) || !(net > 0)) return { ok: false, error: `Line ${i + 1}: gross and net weight must be more than 0.` };
       if (net > gross + 0.0005) return { ok: false, error: `Line ${i + 1}: net weight cannot be more than gross weight.` };
       if (!(rate > 0)) return { ok: false, error: `Line ${i + 1}: rate must be more than 0.` };
-      const amount = line.amount !== undefined && line.amount > 0 ? round2(line.amount) : urdLineAmount(net, rate, line.purity);
+      const amount = line.amount !== undefined && line.amount > 0 ? Math.round(line.amount) : urdLineAmount(net, rate, line.purity);
       if (!(amount > 0)) return { ok: false, error: `Line ${i + 1}: amount must be more than 0.` };
       items.push({
         id: createId('urdi'),

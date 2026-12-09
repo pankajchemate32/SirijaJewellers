@@ -314,7 +314,7 @@ export const ReportsPage: React.FC = () => {
       });
       const itemsByBill = new Map<string, typeof db.urd_bill_items>();
       db.urd_bill_items.forEach((i) => itemsByBill.set(i.urd_bill_id, [...(itemsByBill.get(i.urd_bill_id) || []), i]));
-      columns = ['URD No', 'URD Date', 'Customer', 'Gross Wt (gm)', 'Net Wt (gm)', 'Purity', 'Used on Invoice', 'Invoice Date', 'Amount Used (INR)', 'URD Remaining (INR)'];
+      columns = ['URD No', 'URD Date', 'Customer', 'Gross Wt (gm)', 'Net Wt (gm)', 'Purity (%)', 'Used on Invoice', 'Invoice Date', 'Amount Used (INR)', 'URD Remaining (INR)'];
       rows = adjustments.map((a) => {
         const b = billById.get(a.urd_bill_id);
         const items = itemsByBill.get(a.urd_bill_id) || [];
@@ -394,7 +394,7 @@ export const ReportsPage: React.FC = () => {
       const bills = db.urd_bills.filter((b) => inRange(b.urd_date));
       const billById = new Map(bills.map((b) => [b.id, b]));
       const items = db.urd_bill_items.filter((i) => billById.has(i.urd_bill_id));
-      columns = ['URD No', 'Date', 'Customer', 'Mobile', 'Item', 'Gross Wt (gm)', 'Net Wt (gm)', 'Purity', 'Rate / gm (INR)', 'Amount (INR)', 'Status'];
+      columns = ['URD No', 'Date', 'Customer', 'Mobile', 'Item', 'Gross Wt (gm)', 'Net Wt (gm)', 'Purity (%)', 'Rate / gm (INR)', 'Amount (INR)', 'Status'];
       const sum = { gross: 0, net: 0, amount: 0 };
       rows = items.map((i) => {
         const b = billById.get(i.urd_bill_id)!;

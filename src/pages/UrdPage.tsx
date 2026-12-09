@@ -5,7 +5,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useStore } from '../context/StoreContext';
 import { customerUrdBalance, remainingOnBill, urdLineAmount, urdUseState, UrdUseState, usedOnBill } from '../lib/urd';
 import { UrdBill } from '../types/database';
-import { formatDateDisplay, formatDateTimeDisplay, formatINR, round2, todayISO } from '../utils/format';
+import { formatDateDisplay, formatDateTimeDisplay, formatINR, formatINRCompact, round2, todayISO } from '../utils/format';
 
 const inputCls =
   'mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-[#C88A12]';
@@ -46,7 +46,7 @@ const newLine = (rate: number): LineDraft => ({
 const autoAmount = (l: LineDraft) =>
   urdLineAmount(parseFloat(l.net_weight) || 0, parseFloat(l.rate_per_gram) || 0, l.purity);
 
-const lineAmount = (l: LineDraft) => (l.amount.trim() !== '' ? round2(parseFloat(l.amount) || 0) : autoAmount(l));
+const lineAmount = (l: LineDraft) => (l.amount.trim() !== '' ? Math.round(parseFloat(l.amount) || 0) : autoAmount(l));
 
 /** URD (old gold) bills: create, list, view / print, and see where each bill's value was used. */
 export const UrdPage: React.FC = () => {
@@ -276,12 +276,12 @@ export const UrdPage: React.FC = () => {
                   <input type="number" min={0} step="0.001" value={l.net_weight} onChange={(e) => set({ net_weight: e.target.value })} className={`${inputCls} font-mono-num`} />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600">Tunch / purity (%)</label>
+                  <label className="block text-xs font-semibold text-slate-600">Purity (%)</label>
                   <input
                     value={l.purity}
                     onChange={(e) => set({ purity: e.target.value })}
                     placeholder="e.g. 91.6"
-                    title="Fine gold %, from the tunch test. 916 or 22K also work."
+                    title="Fine gold % (tunch). 916 or 22K also work."
                     className={`${inputCls} font-mono-num`}
                   />
                 </div>
@@ -294,10 +294,10 @@ export const UrdPage: React.FC = () => {
                   <input
                     type="number"
                     min={0}
-                    step="0.01"
+                    step="1"
                     value={l.amount !== '' ? l.amount : autoAmount(l) || ''}
                     onChange={(e) => set({ amount: e.target.value === String(autoAmount(l)) ? '' : e.target.value })}
-                    title="Net weight x rate x tunch %. Type a figure to change it; clear it to go back to the calculation."
+                    title="Net weight x rate x purity %, rounded to the rupee. Type a figure to change it; clear it to go back to the calculation."
                     className={`${inputCls} font-mono-num`}
                   />
                   <p className="mt-1 text-[11px] text-slate-500">
@@ -306,7 +306,7 @@ export const UrdPage: React.FC = () => {
                         Use calculated
                       </button>
                     ) : (
-                      'Net wt × rate × tunch %'
+                      'Net wt × rate × purity %, rounded'
                     )}
                   </p>
                 </div>
@@ -428,7 +428,7 @@ export const UrdPage: React.FC = () => {
                       <div className="font-medium text-slate-900">{bill.customer_name}</div>
                       <div className="font-mono-num text-xs text-slate-500">{bill.customer_mobile}</div>
                     </td>
-                    <td className="px-4 py-3.5 text-right font-mono-num font-semibold">{formatINR(bill.total_amount)}</td>
+                    <td className="px-4 py-3.5 text-right font-mono-num font-semibold">{formatINRCompact(bill.total_amount)}</td>
                     <td className="px-4 py-3.5 text-right font-mono-num text-slate-600">{formatINR(used)}</td>
                     <td className="px-4 py-3.5 text-right font-mono-num font-semibold text-amber-800">{formatINR(remainingOnBill(bill, db.urd_adjustments))}</td>
                     <td className="px-4 py-3.5">
@@ -549,7 +549,7 @@ const UrdBillView: React.FC<{ bill: UrdBill; onClose: () => void; onCancel?: () 
                 <th className="px-2 py-2">Description</th>
                 <th className="px-2 py-2 text-right">Gross wt (g)</th>
                 <th className="px-2 py-2 text-right">Net wt (g)</th>
-                <th className="px-2 py-2">Purity</th>
+                <th className="px-2 py-2">Purity (%)</th>
                 <th className="px-2 py-2 text-right">Rate / g</th>
                 <th className="px-2 py-2 text-right">Amount</th>
               </tr>
@@ -563,14 +563,14 @@ const UrdBillView: React.FC<{ bill: UrdBill; onClose: () => void; onCancel?: () 
                   <td className="px-2 py-2 text-right font-mono-num">{it.net_weight.toFixed(3)}</td>
                   <td className="px-2 py-2">{it.purity}</td>
                   <td className="px-2 py-2 text-right font-mono-num">{formatINR(it.rate_per_gram)}</td>
-                  <td className="px-2 py-2 text-right font-mono-num font-semibold">{formatINR(it.amount)}</td>
+                  <td className="px-2 py-2 text-right font-mono-num font-semibold">{formatINRCompact(it.amount)}</td>
                 </tr>
               ))}
             </tbody>
             <tfoot>
               <tr className="border-t border-slate-300">
                 <td colSpan={6} className="px-2 py-2 text-right font-semibold">Total value</td>
-                <td className="px-2 py-2 text-right font-mono-num text-sm font-bold text-slate-900">{formatINR(bill.total_amount)}</td>
+                <td className="px-2 py-2 text-right font-mono-num text-sm font-bold text-slate-900">{formatINRCompact(bill.total_amount)}</td>
               </tr>
             </tfoot>
           </table>

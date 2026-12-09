@@ -11,8 +11,9 @@ describe('URD amount from tunch', () => {
     expect(urdTunchPercent('old')).toBe(100);
   });
 
-  it('amount = net weight x rate x tunch %', () => {
-    expect(urdLineAmount(10, 7920, '91.6')).toBe(72547.2);
+  it('amount = net weight x rate x tunch %, rounded to the rupee', () => {
+    expect(urdLineAmount(10, 7920, '91.6')).toBe(72547);
+    expect(urdLineAmount(2.345, 7920, '91.6')).toBe(17012); // 17012.03 rounded
     expect(urdLineAmount(10, 7920, '')).toBe(79200);
     expect(urdLineAmount(10, 7920)).toBe(79200);
   });

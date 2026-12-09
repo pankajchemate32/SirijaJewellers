@@ -96,8 +96,8 @@ export function urdTunchPercent(purity: string | undefined | null): number {
   return n > 0 && n <= 100 ? n : 100;
 }
 
-/** URD line amount: net weight x rate x tunch %. */
+/** URD line amount: net weight x rate x tunch %, rounded to the nearest rupee. */
 export function urdLineAmount(netWeight: number, ratePerGram: number, purity?: string): number {
   const tunch = purity === undefined ? 100 : urdTunchPercent(purity);
-  return round2((Number(netWeight) || 0) * (Number(ratePerGram) || 0) * (tunch / 100));
+  return Math.round((Number(netWeight) || 0) * (Number(ratePerGram) || 0) * (tunch / 100));
 }
