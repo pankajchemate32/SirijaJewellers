@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, Plus, Search } from 'lucide-react';
+import { Pagination, usePagination } from '../components/Pagination';
+import { ChevronDown, ChevronUp, FileSpreadsheet, Plus, Search } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { customerUrdBalance } from '../lib/urd';
 import { Customer, PaymentMode, SALE_PAYMENT_MODES, URD_MODE } from '../types/database';
 import { formatDateDisplay, formatINR, parseTaxId, taxIdOf, todayISO } from '../utils/format';
 import { TaxIdHint } from '../components/TaxIdHint';
+import { exportReportToExcel } from '../utils/excel';
 
 export const CustomersPage: React.FC = () => {
   const { db, saveCustomer, recordSalePayment } = useStore();
@@ -85,11 +87,32 @@ export const CustomersPage: React.FC = () => {
         };
       });
   }, [db.customers, db.sales, db.urd_bills, db.urd_adjustments, search]);
+  const customerPager = usePagination(customerSummaries);
 
   const totalReceivable = useMemo(
     () => db.sales.reduce((sum, s) => sum + s.balance_due, 0),
     [db.sales]
   );
+
+  /** Customer list (as filtered by the search) to Excel, with GSTIN and PAN. */
+  const handleExport = () => {
+    exportReportToExcel(
+      `Customers_${todayISO()}.xlsx`,
+      'Customers',
+      customerSummaries.map((s) => ({
+        Name: s.customer.name,
+        Mobile: s.customer.mobile,
+        Address: s.customer.address,
+        GSTIN: s.customer.gstin || '',
+        PAN: s.customer.pan || '',
+        Invoices: s.purchaseCount,
+        'Total Billed (INR)': Math.round(s.totalValue * 100) / 100,
+        'Balance Due (INR)': Math.round(s.pendingAmount * 100) / 100,
+        'URD Balance (INR)': Math.round(s.urdBalance * 100) / 100,
+        'Customer Since': formatDateDisplay(s.customer.created_at.slice(0, 10)),
+      }))
+    );
+  };
 
   const handleCollect = (e: React.FormEvent) => {
     e.preventDefault();
@@ -131,6 +154,15 @@ export const CustomersPage: React.FC = () => {
               {formatINR(totalReceivable)}
             </strong>
           </div>
+          <button
+            type="button"
+            onClick={handleExport}
+            disabled={customerSummaries.length === 0}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E7E5E0] bg-white px-3.5 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-40 whitespace-nowrap"
+          >
+            <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
+            <span>Export to Excel</span>
+          </button>
           <button
             type="button"
             onClick={openAdd}
@@ -253,7 +285,7 @@ export const CustomersPage: React.FC = () => {
                 </td>
               </tr>
             ) : (
-              customerSummaries.map(({ customer, invoices, purchaseCount, totalValue, pendingAmount, urdBalance }) => {
+              customerPager.pageItems.map(({ customer, invoices, purchaseCount, totalValue, pendingAmount, urdBalance }) => {
                 const isExpanded = expandedId === customer.id;
                 return (
                   <React.Fragment key={customer.id}>
@@ -433,6 +465,7 @@ export const CustomersPage: React.FC = () => {
             )}
           </tbody>
         </table>
+            <Pagination pager={customerPager} className="border-t border-slate-100" />
       </div>
     </div>
   );

@@ -97,12 +97,6 @@ export function generateInvoicePdf(
   doc.setTextColor(24, 24, 27);
   doc.text(`Invoice No: ${sale.invoice_number}`, pageWidth - 14, 25, { align: 'right' });
   doc.text(`Date: ${formatDateDisplay(sale.sale_date)}`, pageWidth - 14, 30, { align: 'right' });
-  doc.text(
-    `Tax Type: ${sale.tax_mode === 'IGST' ? 'Inter-State (IGST)' : 'Intra-State (CGST + SGST)'}`,
-    pageWidth - 14,
-    35,
-    { align: 'right' }
-  );
 
   const dividerY = Math.max(addrBottom + 10, 42);
   doc.setDrawColor(228, 228, 231);
@@ -290,7 +284,6 @@ export function generateInvoicePdf(
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8);
   doc.setTextColor(113, 113, 122);
-  doc.text('Certified pure MMTC bullion sold in original tamper-proof packaging.', 14, footerY + 6);
   doc.text(`For ${shop.shop_name}`, pageWidth - 14, footerY + 6, { align: 'right' });
   doc.text('Authorized Signatory', pageWidth - 14, footerY + 18, { align: 'right' });
 

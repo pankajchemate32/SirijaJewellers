@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Pagination, usePagination } from '../components/Pagination';
 import {
   ArrowRightLeft,
   CheckCircle2,
@@ -18,6 +19,7 @@ import { CompressedImage } from '../utils/image';
 import {
   downloadMmtcTemplate,
   downloadProductTemplate,
+  exportReportToExcel,
   ParsedProductRow,
   ParsedWorkbookPreview,
   parseMmtcExcelFile,
@@ -169,6 +171,38 @@ export const InventoryPage: React.FC = () => {
       );
     });
   }, [db.stock_items, productById, search, metalFilter, statusFilter, storeFilter]);
+  const stockPager = usePagination(filteredStock, 50);
+
+  /** The units list as filtered on screen, every column except the photo. */
+  const handleExportUnits = () => {
+    const storeName = new Map(db.stores.map((s) => [s.id, s.name]));
+    exportReportToExcel(
+      `Inventory_${todayISO()}.xlsx`,
+      'Inventory',
+      filteredStock.map((st) => {
+        const prod = productById.get(st.product_id);
+        return {
+          'Stock ID': st.id,
+          'Product': prod?.name || '',
+          'SKU': prod?.sku_code || '',
+          'Metal': prod?.metal || '',
+          'Purity': prod?.purity || '',
+          'Type': prod?.type || '',
+          'Weight (gm)': prod?.weight_grams ?? 0,
+          'HSN': prod?.hsn_code || '',
+          'Certificate / Serial No.': st.serial_number,
+          'Barcode': st.barcode || '',
+          'Supplier': st.supplier_id ? supplierById.get(st.supplier_id) || '' : 'Direct Import',
+          'Purchase Date': formatDateDisplay(st.purchase_date),
+          'Purchase Cost (INR)': st.purchase_price,
+          'Status': st.status,
+          'Sold on Invoice': st.sale_id ? saleById.get(st.sale_id) || '' : '',
+          'Store': st.store_id ? storeName.get(st.store_id) || '' : '',
+          'Notes': st.notes || '',
+        };
+      })
+    );
+  };
 
   const movable = filteredStock.filter((st) => st.status !== 'Sold');
   const allMovableSelected = movable.length > 0 && movable.every((st) => selected.has(st.id));
@@ -376,6 +410,7 @@ export const InventoryPage: React.FC = () => {
         String(p.weight_grams).includes(q)
     );
   }, [db.products, productSearch]);
+  const productPager = usePagination(filteredProducts);
 
   return (
     <div className="space-y-6">
@@ -501,6 +536,16 @@ export const InventoryPage: React.FC = () => {
                   </option>
                 ))}
               </select>
+              <button
+                type="button"
+                onClick={handleExportUnits}
+                disabled={filteredStock.length === 0}
+                title="Exports the units shown with the current search and filters"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
+              >
+                <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
+                Export to Excel ({filteredStock.length})
+              </button>
             </div>
           </div>
 
@@ -573,7 +618,7 @@ export const InventoryPage: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredStock.map((st) => {
+                  stockPager.pageItems.map((st) => {
                     const prod = productById.get(st.product_id);
                     return (
                       <tr key={st.id} className={`hover:bg-amber-50/30 ${selected.has(st.id) ? 'bg-amber-50/50' : ''}`}>
@@ -722,6 +767,7 @@ export const InventoryPage: React.FC = () => {
                 )}
               </tbody>
             </table>
+            <Pagination pager={stockPager} className="border-t border-slate-100" />
           </div>
         </div>
       )}
@@ -1123,7 +1169,7 @@ export const InventoryPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredProducts.map((p) => {
+                {productPager.pageItems.map((p) => {
                   const availCount = db.stock_items.filter(
                     (s) => s.product_id === p.id && s.status === 'Available'
                   ).length;
@@ -1207,6 +1253,7 @@ export const InventoryPage: React.FC = () => {
                 })}
               </tbody>
             </table>
+            <Pagination pager={productPager} className="border-t border-slate-100" />
           </div>
         </div>
       )}
@@ -1224,8 +1271,9 @@ export const InventoryPage: React.FC = () => {
                   Upload your MMTC Excel sheet (.xlsx, .xls, or .csv). Products are matched or
                   auto-created by <strong>SKU Code</strong>, individual units are tracked by{' '}
                   <strong>Certificate / Serial No.</strong>, duplicates are automatically skipped,
-                  and any <strong>Summary</strong> sheet is excluded so aggregated stock is never
-                  double-counted.
+                  any <strong>Summary</strong> sheet is excluded so aggregated stock is never
+                  double-counted, and each unit's <strong>Purchase Cost</strong> is taken exactly as in the
+                  sheet (a blank cost is saved as 0).
                 </p>
               </div>
               <button
@@ -1381,6 +1429,7 @@ export const InventoryPage: React.FC = () => {
                       <th className="px-4 py-3">Metal / Purity / Wt</th>
                       <th className="px-4 py-3">Cert / Serial No.</th>
                       <th className="px-4 py-3">Barcode</th>
+                      <th className="px-4 py-3 text-right">Purchase Cost</th>
                       <th className="px-4 py-3">Validation</th>
                     </tr>
                   </thead>
@@ -1400,6 +1449,9 @@ export const InventoryPage: React.FC = () => {
                         </td>
                         <td className="px-4 py-3 font-mono-num text-xs text-slate-500">
                           {r.barcode || '—'}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono-num text-xs">
+                          {r.purchase_price > 0 ? formatINR(r.purchase_price) : <span className="text-slate-400">₹0.00 (blank)</span>}
                         </td>
                         <td className="px-4 py-3 text-xs font-semibold">
                           <span

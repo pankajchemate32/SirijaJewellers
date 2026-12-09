@@ -1203,6 +1203,7 @@ export function createSeedDatabase(): DatabaseState {
       },
     ],
     serial_counters: [],
+    audit_logs: [],
 
     next_stock_seq: 1017,
     next_purchase_seq: 3,
@@ -1236,6 +1237,7 @@ export function createEmptyDatabase(): DatabaseState {
     urd_adjustments: [],
     serial_prefix_rules: [],
     serial_counters: [],
+    audit_logs: [],
     next_stock_seq: 1001,
     next_purchase_seq: 1,
     next_return_seq: 1,

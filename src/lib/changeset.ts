@@ -26,6 +26,7 @@ export const TABLES = [
   'urd_bill_items',
   'urd_adjustments',
   'serial_prefix_rules',
+  'audit_logs',
 ] as const;
 
 export type TableName = (typeof TABLES)[number] | 'shop_settings';
@@ -33,6 +34,8 @@ export type TableName = (typeof TABLES)[number] | 'shop_settings';
 export interface ChangeSet {
   upserts: Partial<Record<TableName, Record<string, unknown>[]>>;
   deletes: Partial<Record<TableName, string[]>>;
+  /** Admin edit of one bill: lets the database change that bill (and only that one). */
+  edit?: { kind: 'sale' | 'purchase'; id: string };
 }
 
 /** The counters live on the shop_settings row in the database. */

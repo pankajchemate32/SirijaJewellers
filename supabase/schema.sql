@@ -75,6 +75,14 @@ create table if not exists public.jwms_users (
 );
 -- A login email belongs to exactly one user of one tenant.
 create unique index if not exists jwms_ux_users_email on public.jwms_users (lower(email));
+-- Username logins (optional; users without an email). The login email of such a user is a hidden
+-- address <username>@<domain> made by the app, so a username is unique across all shops like an email.
+alter table public.jwms_users add column if not exists username text;
+create unique index if not exists jwms_ux_users_username on public.jwms_users (lower(username)) where coalesce(username, '') <> '';
+do $$ begin
+  alter table public.jwms_users add constraint users_username_format
+    check (coalesce(username, '') = '' or username ~ '^[a-z0-9][a-z0-9._-]{2,29}$');
+exception when duplicate_object then null; end $$;
 do $$ begin
   alter table public.jwms_users add constraint users_role_v2 check (role in ('admin', 'manager', 'purchase', 'sales'));
 exception when duplicate_object then null; end $$;
@@ -517,6 +525,46 @@ create table if not exists public.jwms_item_photos (
   )
 );
 
+-- History of every change to a sales bill, purchase or URD bill (append-only).
+-- changes = [{ "field": "...", "before": ..., "after": ... }, ...]
+create table if not exists public.jwms_audit_logs (
+  tenant_id text not null,
+  id text not null,
+  entity_type text not null check (entity_type in ('sale', 'purchase', 'urd')),
+  entity_id text not null,
+  entity_number text not null default '',
+  action text not null check (action in ('create', 'edit', 'delete', 'cancel', 'reverse', 'payment', 'attachment')),
+  summary text not null default '',
+  changes jsonb not null default '[]',
+  user_name text not null default '',
+  created_at timestamptz not null default now(),
+  primary key (tenant_id, id)
+);
+create index if not exists jwms_ix_audit_entity on public.jwms_audit_logs (tenant_id, entity_type, entity_id, created_at desc);
+create index if not exists jwms_ix_audit_date on public.jwms_audit_logs (tenant_id, created_at desc);
+
+-- One optional photo per sales bill or purchase (for example a card machine slip),
+-- loaded on demand like item photos.
+create table if not exists public.jwms_invoice_attachments (
+  tenant_id text not null,
+  id text not null, -- '<owner_type>:<owner_id>'
+  owner_type text not null check (owner_type in ('sale', 'purchase')),
+  owner_id text not null,
+  data_url text not null,
+  mime_type text not null check (mime_type in ('image/webp', 'image/jpeg', 'image/png')),
+  width integer not null check (width between 1 and 4096),
+  height integer not null check (height between 1 and 4096),
+  size_bytes integer not null check (size_bytes > 0),
+  created_by text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (tenant_id, id),
+  constraint invoice_attachments_id_check check (id = owner_type || ':' || owner_id),
+  constraint invoice_attachments_data_url_check check (
+    left(data_url, 23) ~ '^data:image/(webp|jpeg|png);base64,' and length(data_url) <= 600000
+  )
+);
+
 -- ---------------------------------------------------------------------
 -- 3. References. Every one includes tenant_id, so no row can point at
 --    another tenant's row. Added by name so that this file can run again.
@@ -570,6 +618,8 @@ select pg_temp.add_fk('fk_urd_adj_payment', 'urd_adjustments', 'tenant_id, payme
 select pg_temp.add_fk('fk_urd_adj_customer', 'urd_adjustments', 'tenant_id, customer_id', 'customers', 'tenant_id, id');
 select pg_temp.add_fk('fk_photos_product', 'item_photos', 'tenant_id, product_id', 'products', 'tenant_id, id', 'on delete cascade');
 select pg_temp.add_fk('fk_photos_stock', 'item_photos', 'tenant_id, stock_item_id', 'stock_items', 'tenant_id, id', 'on delete cascade');
+select pg_temp.add_fk('fk_audit_tenant', 'audit_logs', 'tenant_id', 'tenants', 'id');
+select pg_temp.add_fk('fk_invoice_attachments_tenant', 'invoice_attachments', 'tenant_id', 'tenants', 'id');
 
 -- ---------------------------------------------------------------------
 -- 4. Who is signed in
@@ -641,12 +691,14 @@ end $$;
 create or replace function public.jwms_table_read_roles(p_table text) returns text[]
 language sql immutable as $$
   select case
-    when p_table in ('users','shop_settings','metal_rates','products','stock_items','stores','payments','item_photos')
+    when p_table in ('users','shop_settings','metal_rates','products','stock_items','stores','payments','item_photos','invoice_attachments')
       then array['admin','manager','purchase','sales']
     when p_table in ('suppliers','purchases','purchase_items','stock_movements','store_transfers','serial_prefix_rules')
       then array['admin','manager','purchase']
     when p_table in ('customers','sales','sale_items','returns','urd_bills','urd_bill_items','urd_adjustments')
       then array['admin','manager','sales']
+    when p_table = 'audit_logs'
+      then array['admin']
     else array[]::text[]
   end
 $$;
@@ -661,7 +713,7 @@ language sql immutable as $$
   select array['users','shop_settings','metal_rates','products','suppliers','customers','stores',
                'serial_prefix_rules','serial_counters','purchases','purchase_items','sales','sale_items',
                'returns','stock_items','payments','stock_movements','store_transfers','urd_bills',
-               'urd_bill_items','urd_adjustments','item_photos']
+               'urd_bill_items','urd_adjustments','item_photos','audit_logs','invoice_attachments']
 $$;
 
 -- A role that asks for a table it may not open gets an error (SQLSTATE 42501,
@@ -701,11 +753,34 @@ drop function if exists public.jwms_check_request();
 create or replace function public.jwms_resetting() returns boolean
 language sql stable as $$ select coalesce(current_setting('jwms.allow_reset', true), '') = 'on' $$;
 
--- Append-only tables: history is never edited or deleted.
+-- Admin bill edit in progress (set only by apply_changeset, for one bill, inside
+-- its transaction): true when the row belongs to that bill.
+create or replace function public.jwms_editing(p_kind text, p_id text) returns boolean
+language sql stable as $$
+  select p_id is not null and coalesce(current_setting('jwms.admin_edit', true), '') = p_kind || ':' || p_id
+$$;
+
+-- Append-only tables: history is never edited or deleted (except the rows of
+-- the one bill an Admin is editing).
 create or replace function public.jwms_trg_append_only() returns trigger
 language plpgsql as $$
+declare
+  v_purchase text;
+  v_old jsonb := to_jsonb(old);
 begin
   if public.jwms_resetting() then return coalesce(new, old); end if;
+  if tg_table_name = 'jwms_payments' and v_old ->> 'reference_type' in ('sale', 'purchase')
+     and public.jwms_editing(v_old ->> 'reference_type', v_old ->> 'reference_id') then
+    return coalesce(new, old);
+  end if;
+  if tg_table_name = 'jwms_urd_adjustments' and public.jwms_editing('sale', v_old ->> 'sale_id') then
+    return coalesce(new, old);
+  end if;
+  if tg_table_name in ('jwms_stock_movements', 'jwms_store_transfers') and tg_op = 'DELETE' then
+    select purchase_id into v_purchase from public.jwms_stock_items
+     where tenant_id = old.tenant_id and id = v_old ->> 'stock_item_id';
+    if public.jwms_editing('purchase', v_purchase) then return old; end if;
+  end if;
   raise exception 'Records in % are history and cannot be changed or deleted.', tg_table_name;
 end $$;
 drop trigger if exists movements_readonly on public.jwms_stock_movements;
@@ -722,6 +797,9 @@ create trigger urd_items_readonly before update or delete on public.jwms_urd_bil
   for each row execute function public.jwms_trg_append_only();
 drop trigger if exists payments_readonly on public.jwms_payments;
 create trigger payments_readonly before update or delete on public.jwms_payments
+  for each row execute function public.jwms_trg_append_only();
+drop trigger if exists audit_logs_readonly on public.jwms_audit_logs;
+create trigger audit_logs_readonly before update or delete on public.jwms_audit_logs
   for each row execute function public.jwms_trg_append_only();
 
 -- Stock status changes must follow a real transaction.
@@ -743,7 +821,8 @@ begin
   end if;
 
   if new.status = 'Sold' then
-    if old.status = 'Sold' and new.sale_item_id is distinct from old.sale_item_id then
+    if old.status = 'Sold' and new.sale_item_id is distinct from old.sale_item_id
+       and not (public.jwms_editing('sale', old.sale_id) and new.sale_id = old.sale_id) then
       raise exception 'Serial % is already sold and cannot be sold again.', old.serial_number;
     end if;
     if old.status not in ('Available', 'Sold') then
@@ -755,6 +834,10 @@ begin
       raise exception 'Serial % can only be marked Sold through a bill.', old.serial_number;
     end if;
   elsif old.status = 'Sold' then
+    if public.jwms_editing('sale', old.sale_id) and new.status = 'Available' then
+      -- Admin removed this coin from the bill it was sold on.
+      return new;
+    end if;
     if not exists (
       select 1 from public.jwms_returns r
       where r.tenant_id = old.tenant_id and r.stock_item_id = old.id and r.sale_item_id = old.sale_item_id) then
@@ -775,6 +858,13 @@ create trigger stock_status_guard before insert or update on public.jwms_stock_i
 create or replace function public.jwms_trg_sales_guard() returns trigger
 language plpgsql as $$
 begin
+  if public.jwms_editing('sale', old.id) then
+    -- Admin edit: everything may change except the bill number.
+    if new.invoice_number <> old.invoice_number then
+      raise exception 'The number of invoice % cannot be changed.', old.invoice_number;
+    end if;
+    return new;
+  end if;
   if new.invoice_number <> old.invoice_number
      or new.sale_date <> old.sale_date
      or new.subtotal <> old.subtotal
@@ -798,6 +888,9 @@ create trigger sales_guard before update on public.jwms_sales
 create or replace function public.jwms_trg_sale_items_guard() returns trigger
 language plpgsql as $$
 begin
+  if public.jwms_editing('sale', old.sale_id) and not old.returned and not new.returned then
+    return new;
+  end if;
   if (to_jsonb(new) - 'returned') <> (to_jsonb(old) - 'returned') then
     raise exception 'Bill lines cannot be changed after saving.';
   end if;
@@ -814,6 +907,10 @@ create trigger sale_items_guard before update on public.jwms_sale_items
 create or replace function public.jwms_trg_purchases_guard() returns trigger
 language plpgsql as $$
 begin
+  if public.jwms_editing('purchase', old.id) and old.status = 'completed' and new.status = 'completed'
+     and new.purchase_number = old.purchase_number then
+    return new; -- Admin edit of a completed purchase
+  end if;
   if old.status = 'reversed' then
     raise exception 'Purchase % is reversed and cannot be changed.', old.purchase_number;
   end if;
@@ -836,7 +933,9 @@ create or replace function public.jwms_trg_purchase_items_guard() returns trigge
 language plpgsql as $$
 declare v_status text;
 begin
-  if public.jwms_resetting() then return coalesce(new, old); end if;
+  if public.jwms_resetting() or public.jwms_editing('purchase', coalesce(new.purchase_id, old.purchase_id)) then
+    return coalesce(new, old);
+  end if;
   select status into v_status from public.jwms_purchases
    where tenant_id = coalesce(new.tenant_id, old.tenant_id) and id = coalesce(new.purchase_id, old.purchase_id);
   if tg_op <> 'INSERT' and v_status is distinct from 'draft' and v_status is not null then
@@ -945,14 +1044,14 @@ declare
   v_tables text[] := array[
     'users','shop_settings','metal_rates','stores','serial_prefix_rules','products','suppliers','customers',
     'purchases','purchase_items','sales','sale_items','returns','stock_items',
-    'payments','stock_movements','store_transfers','urd_bills','urd_bill_items','urd_adjustments'];
+    'payments','stock_movements','store_transfers','urd_bills','urd_bill_items','urd_adjustments','audit_logs'];
   v_write jsonb := '{
     "users": ["admin","manager"],
     "shop_settings": ["admin","manager","purchase","sales"],
     "metal_rates": ["admin","manager"],
     "stores": ["admin","manager"],
     "serial_prefix_rules": ["admin"],
-    "products": ["admin","manager","purchase"],
+    "products": ["admin","manager","purchase","sales"],
     "suppliers": ["admin","manager","purchase"],
     "customers": ["admin","manager","sales"],
     "purchases": ["admin","manager","purchase"],
@@ -966,7 +1065,8 @@ declare
     "store_transfers": ["admin","manager","purchase"],
     "urd_bills": ["admin","manager","sales"],
     "urd_bill_items": ["admin","manager","sales"],
-    "urd_adjustments": ["admin","manager","sales"]
+    "urd_adjustments": ["admin","manager","sales"],
+    "audit_logs": ["admin","manager","purchase","sales"]
   }';
   v_counters text[] := array['next_invoice_number','next_stock_seq','next_purchase_seq','next_return_seq','next_urd_seq'];
   v_table text;
@@ -978,9 +1078,42 @@ declare
   v_count int := 0;
   v_row jsonb;
   v_old jsonb;
+  v_ok boolean;
+  -- Admin bill edit: { "edit": { "kind": "sale" | "purchase", "id": "<bill id>" } }
+  v_edit_kind text := p_changes #>> '{edit,kind}';
+  v_edit_id text := p_changes #>> '{edit,id}';
+  v_delete_order text[] := array[
+    'purchases','purchase_items','urd_adjustments','payments','sale_items',
+    'stock_movements','store_transfers','stock_items'];
 begin
   if v_tenant is null or v_role is null then
     perform public.jwms_deny('your login is not an active user of an active shop. Ask your Admin to add your email.');
+  end if;
+
+  -- Admin bill edit: only an Admin, one existing bill, and the bill guards then let
+  -- this one bill (and nothing else) change for the rest of this transaction.
+  if p_changes ? 'edit' then
+    if v_role <> 'admin' then
+      perform public.jwms_deny('only an Admin can edit bills.');
+    end if;
+    if v_edit_kind = 'sale' then
+      select status into v_status from public.jwms_sales where tenant_id = v_tenant and id = v_edit_id;
+      if v_status is null then
+        raise exception 'The invoice to edit was not found.';
+      end if;
+      if v_status <> 'completed' or exists (
+         select 1 from public.jwms_returns r where r.tenant_id = v_tenant and r.sale_id = v_edit_id) then
+        raise exception 'An invoice with returned items cannot be edited.';
+      end if;
+    elsif v_edit_kind = 'purchase' then
+      select status into v_status from public.jwms_purchases where tenant_id = v_tenant and id = v_edit_id;
+      if v_status is distinct from 'completed' then
+        raise exception 'Only a completed purchase can be edited this way.';
+      end if;
+    else
+      raise exception 'Unknown bill to edit.';
+    end if;
+    perform set_config('jwms.admin_edit', v_edit_kind || ':' || v_edit_id, true);
   end if;
 
   for v_table in select jsonb_object_keys(coalesce(p_changes -> 'upserts', '{}')) loop
@@ -998,6 +1131,16 @@ begin
     select to_jsonb(u) into v_old from public.jwms_users u where u.tenant_id = v_tenant and u.id = v_row ->> 'id';
     if v_role <> 'admin' and (v_row ->> 'role' = 'admin' or v_old ->> 'role' = 'admin') then
       perform public.jwms_deny('only an Admin can add or change Admin users.');
+    end if;
+    -- A login (username or email) belongs to one user of one shop: say so plainly instead of a key error.
+    if exists (select 1 from public.jwms_users u
+                where (lower(u.email) = lower(v_row ->> 'email')
+                       or (coalesce(v_row ->> 'username', '') <> '' and lower(u.username) = lower(v_row ->> 'username')))
+                  and not (u.tenant_id = v_tenant and u.id = v_row ->> 'id'))
+       or exists (select 1 from public.jwms_platform_admins p where lower(p.email) = lower(v_row ->> 'email')) then
+      raise exception 'This % is already used by another login.',
+        case when coalesce(v_row ->> 'username', '') <> '' then 'username' else 'email' end
+        using errcode = '23505';
     end if;
   end loop;
 
@@ -1018,7 +1161,13 @@ begin
 
   if v_role = 'sales' then
     for v_row in select * from jsonb_array_elements(coalesce(p_changes #> '{upserts,stock_items}', '[]')) loop
-      if not exists (select 1 from public.jwms_stock_items s where s.tenant_id = v_tenant and s.id = v_row ->> 'id') then
+      -- A new unit is allowed only as a quick add from the sales bill (with its QUICK-ADD import movement).
+      if not exists (select 1 from public.jwms_stock_items s where s.tenant_id = v_tenant and s.id = v_row ->> 'id')
+         and ((v_row ->> 'status') is distinct from 'Available'
+              or not exists (
+                select 1 from jsonb_array_elements(coalesce(p_changes #> '{upserts,stock_movements}', '[]')) m
+                where m ->> 'stock_item_id' = v_row ->> 'id'
+                  and m ->> 'movement_type' = 'IMPORT' and m ->> 'reference_number' = 'QUICK-ADD')) then
         perform public.jwms_deny('Sales users cannot add stock.');
       end if;
     end loop;
@@ -1040,10 +1189,21 @@ begin
     if v_role = 'purchase' and v_row ->> 'movement_type' not in ('IMPORT', 'PURCHASE') then
       perform public.jwms_deny('Purchase users cannot record sales or returns.');
     end if;
-    if v_role = 'sales' and v_row ->> 'movement_type' not in ('SALE', 'RETURN_RESTOCK', 'RETURN_DAMAGED') then
+    -- Sales users may add a missing item from the sales bill (an IMPORT marked QUICK-ADD).
+    if v_role = 'sales' and v_row ->> 'movement_type' not in ('SALE', 'RETURN_RESTOCK', 'RETURN_DAMAGED')
+       and not (v_row ->> 'movement_type' = 'IMPORT' and v_row ->> 'reference_number' = 'QUICK-ADD') then
       perform public.jwms_deny('Sales users cannot record purchases or stock imports.');
     end if;
   end loop;
+
+  -- Sales users may add new products (from the sales bill) but not change existing ones.
+  if v_role = 'sales' then
+    for v_row in select * from jsonb_array_elements(coalesce(p_changes #> '{upserts,products}', '[]')) loop
+      if exists (select 1 from public.jwms_products where tenant_id = v_tenant and id = v_row ->> 'id') then
+        perform public.jwms_deny('Sales users can add new products but not change existing ones.');
+      end if;
+    end loop;
+  end if;
 
   if v_role not in ('admin', 'manager') then
     for v_row in select * from jsonb_array_elements(coalesce(p_changes #> '{upserts,urd_bills}', '[]')) loop
@@ -1053,22 +1213,55 @@ begin
     end loop;
   end if;
 
-  -- Deletes: only draft purchases (and their lines) may ever be deleted.
+  -- Deletes. Normally only draft purchases (and their lines). In an Admin bill
+  -- edit, also the lines, payments, URD use and (purchase) unsold stock of that bill.
   for v_table in select jsonb_object_keys(coalesce(p_changes -> 'deletes', '{}')) loop
-    if jsonb_array_length(p_changes -> 'deletes' -> v_table) = 0 then
-      continue;
-    end if;
-    if v_table not in ('purchases', 'purchase_items') then
+    if jsonb_array_length(p_changes -> 'deletes' -> v_table) > 0 and not (v_table = any(v_delete_order)) then
       raise exception 'Records in % cannot be deleted.', v_table;
     end if;
-    if v_role not in ('admin', 'manager', 'purchase') then
-      perform public.jwms_deny(format('your role (%s) cannot change %s.', v_role, v_table));
+  end loop;
+  foreach v_table in array v_delete_order loop
+    if jsonb_array_length(coalesce(p_changes -> 'deletes' -> v_table, '[]')) = 0 then
+      continue;
+    end if;
+    if v_table in ('purchases', 'purchase_items') then
+      if v_role not in ('admin', 'manager', 'purchase') then
+        perform public.jwms_deny(format('your role (%s) cannot change %s.', v_role, v_table));
+      end if;
+    elsif v_edit_kind is null then
+      raise exception 'Records in % cannot be deleted.', v_table;
     end if;
     for v_id in select jsonb_array_elements_text(p_changes -> 'deletes' -> v_table) loop
       if v_table = 'purchases' then
         select status into v_status from public.jwms_purchases where tenant_id = v_tenant and id = v_id;
         if v_status is distinct from 'draft' and v_status is not null then
           raise exception 'Only draft purchases can be deleted.';
+        end if;
+      elsif v_table <> 'purchase_items' then
+        v_ok := case v_table
+          when 'sale_items' then v_edit_kind = 'sale' and exists (
+            select 1 from public.jwms_sale_items x where x.tenant_id = v_tenant and x.id = v_id and x.sale_id = v_edit_id and not x.returned)
+          when 'payments' then exists (
+            select 1 from public.jwms_payments x where x.tenant_id = v_tenant and x.id = v_id
+              and x.reference_type = v_edit_kind and x.reference_id = v_edit_id)
+          when 'urd_adjustments' then v_edit_kind = 'sale' and exists (
+            select 1 from public.jwms_urd_adjustments x where x.tenant_id = v_tenant and x.id = v_id and x.sale_id = v_edit_id)
+          when 'stock_movements' then v_edit_kind = 'purchase' and exists (
+            select 1 from public.jwms_stock_movements x join public.jwms_stock_items s
+              on s.tenant_id = x.tenant_id and s.id = x.stock_item_id
+             where x.tenant_id = v_tenant and x.id = v_id and s.purchase_id = v_edit_id)
+          when 'store_transfers' then v_edit_kind = 'purchase' and exists (
+            select 1 from public.jwms_store_transfers x join public.jwms_stock_items s
+              on s.tenant_id = x.tenant_id and s.id = x.stock_item_id
+             where x.tenant_id = v_tenant and x.id = v_id and s.purchase_id = v_edit_id)
+          when 'stock_items' then v_edit_kind = 'purchase' and exists (
+            select 1 from public.jwms_stock_items s where s.tenant_id = v_tenant and s.id = v_id
+              and s.purchase_id = v_edit_id and s.status = 'Available'
+              and not exists (select 1 from public.jwms_sale_items si where si.tenant_id = v_tenant and si.stock_item_id = s.id))
+          else false
+        end;
+        if not coalesce(v_ok, false) then
+          raise exception 'Only lines of the bill being edited (and its unsold stock) can be removed.';
         end if;
       end if;
       execute format('delete from public.%I where tenant_id = $1 and id = $2', 'jwms_' || v_table) using v_tenant, v_id;
@@ -1083,6 +1276,11 @@ begin
     end if;
     select jsonb_agg(r || jsonb_build_object('tenant_id', v_tenant)) into v_rows
       from jsonb_array_elements(v_rows) r;
+    if v_table = 'audit_logs' then
+      -- Who and when always come from the database, never from the app.
+      select jsonb_agg(r || jsonb_build_object('user_name', coalesce(public.jwms_app_user_name(), ''), 'created_at', now())) into v_rows
+        from jsonb_array_elements(v_rows) r;
+    end if;
 
     select string_agg(quote_ident(column_name), ', ' order by ordinal_position),
            string_agg(
@@ -1104,6 +1302,7 @@ begin
     v_count := v_count + jsonb_array_length(v_rows);
   end loop;
 
+  perform set_config('jwms.admin_edit', '', true);
   return jsonb_build_object('ok', true, 'rows', v_count);
 end $$;
 
@@ -1186,6 +1385,8 @@ begin
   end if;
   perform set_config('jwms.allow_reset', 'on', true);
   delete from public.jwms_item_photos where tenant_id = v_tenant;
+  delete from public.jwms_invoice_attachments where tenant_id = v_tenant;
+  delete from public.jwms_audit_logs where tenant_id = v_tenant;
   delete from public.jwms_urd_adjustments where tenant_id = v_tenant;
   delete from public.jwms_urd_bill_items where tenant_id = v_tenant;
   delete from public.jwms_urd_bills where tenant_id = v_tenant;
@@ -1206,6 +1407,47 @@ begin
   delete from public.jwms_serial_prefix_rules where tenant_id = v_tenant;
   delete from public.jwms_serial_counters where tenant_id = v_tenant;
   delete from public.jwms_shop_settings where tenant_id = v_tenant;
+end $$;
+
+-- "Clear data and start fresh" (Admin only): removes bills, stock and the audit log; keeps customers,
+-- users, settings, stores and serial rules. Suppliers, products and metal rates only when asked.
+-- Same rules as clearTransactions() in src/lib/clearData.ts (Local Mode).
+create or replace function public.jwms_clear_transactions(
+  p_clear_suppliers boolean, p_clear_products boolean, p_clear_rates boolean, p_restart_numbers boolean
+) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_tenant text := public.jwms_app_tenant();
+begin
+  if v_tenant is null or public.jwms_app_role() is distinct from 'admin' then
+    perform public.jwms_deny('only an Admin can clear data.');
+  end if;
+  perform set_config('jwms.allow_reset', 'on', true);
+  delete from public.jwms_item_photos where tenant_id = v_tenant
+    and (owner_type = 'stock_item' or (p_clear_products and owner_type = 'product'));
+  delete from public.jwms_invoice_attachments where tenant_id = v_tenant;
+  delete from public.jwms_audit_logs where tenant_id = v_tenant;
+  delete from public.jwms_urd_adjustments where tenant_id = v_tenant;
+  delete from public.jwms_urd_bill_items where tenant_id = v_tenant;
+  delete from public.jwms_urd_bills where tenant_id = v_tenant;
+  delete from public.jwms_store_transfers where tenant_id = v_tenant;
+  delete from public.jwms_stock_movements where tenant_id = v_tenant;
+  delete from public.jwms_payments where tenant_id = v_tenant;
+  delete from public.jwms_returns where tenant_id = v_tenant;
+  delete from public.jwms_sale_items where tenant_id = v_tenant;
+  delete from public.jwms_stock_items where tenant_id = v_tenant;
+  delete from public.jwms_sales where tenant_id = v_tenant;
+  delete from public.jwms_purchase_items where tenant_id = v_tenant;
+  delete from public.jwms_purchases where tenant_id = v_tenant;
+  if p_clear_suppliers then delete from public.jwms_suppliers where tenant_id = v_tenant; end if;
+  if p_clear_products then delete from public.jwms_products where tenant_id = v_tenant; end if;
+  if p_clear_rates then delete from public.jwms_metal_rates where tenant_id = v_tenant; end if;
+  if p_restart_numbers then
+    update public.jwms_shop_settings
+       set next_invoice_number = 1001, next_stock_seq = 1001, next_purchase_seq = 1,
+           next_return_seq = 1, next_urd_seq = 1, updated_at = now()
+     where tenant_id = v_tenant;
+  end if;
+  perform set_config('jwms.allow_reset', '', true);
 end $$;
 
 -- Starting data for a new tenant: shop settings, a Main Store and the ABC serial rule.
@@ -1373,6 +1615,85 @@ begin
   delete from public.jwms_item_photos where tenant_id = v_tenant and id = p_owner_type || ':' || p_owner_id;
 end $$;
 
+-- Optional photo per sales bill / purchase (card slip, supplier bill...). Sales
+-- roles attach to sales bills, purchase roles to purchases. Each change is logged.
+create or replace function public.jwms_save_invoice_attachment(
+  p_owner_type text, p_owner_id text, p_data_url text, p_mime_type text, p_width integer, p_height integer
+) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare
+  v_tenant text := public.jwms_app_tenant();
+  v_role text := public.jwms_app_role();
+  v_id text := p_owner_type || ':' || p_owner_id;
+  v_now timestamptz := now();
+  v_number text;
+  v_replaced boolean;
+begin
+  if v_tenant is null then
+    perform public.jwms_deny('your login is not an active user of an active shop.');
+  end if;
+  if p_owner_type = 'sale' then
+    if v_role not in ('admin', 'manager', 'sales') then
+      perform public.jwms_deny('your role cannot change sales bills.');
+    end if;
+    select invoice_number into v_number from public.jwms_sales where tenant_id = v_tenant and id = p_owner_id;
+  elsif p_owner_type = 'purchase' then
+    if v_role not in ('admin', 'manager', 'purchase') then
+      perform public.jwms_deny('your role cannot change purchases.');
+    end if;
+    select purchase_number into v_number from public.jwms_purchases where tenant_id = v_tenant and id = p_owner_id;
+  else
+    raise exception 'Unknown bill for this attachment.';
+  end if;
+  if v_number is null then
+    raise exception 'Bill not saved yet.';
+  end if;
+  if length(coalesce(p_data_url, '')) > 600000 then
+    raise exception 'Attachment too large. Please use a smaller picture.';
+  end if;
+  v_replaced := exists (select 1 from public.jwms_invoice_attachments where tenant_id = v_tenant and id = v_id);
+  insert into public.jwms_invoice_attachments as t
+    (tenant_id, id, owner_type, owner_id, data_url, mime_type, width, height, size_bytes, created_by, created_at, updated_at)
+  values
+    (v_tenant, v_id, p_owner_type, p_owner_id, p_data_url, p_mime_type, p_width, p_height,
+     greatest(1, (length(p_data_url) - position(',' in p_data_url)) * 3 / 4),
+     coalesce(public.jwms_app_user_name(), ''), v_now, v_now)
+  on conflict (tenant_id, id) do update set
+    data_url = excluded.data_url, mime_type = excluded.mime_type, width = excluded.width, height = excluded.height,
+    size_bytes = excluded.size_bytes, created_by = excluded.created_by, updated_at = v_now;
+  insert into public.jwms_audit_logs (tenant_id, id, entity_type, entity_id, entity_number, action, summary, changes, user_name, created_at)
+  values (v_tenant, 'aud_' || replace(gen_random_uuid()::text, '-', ''), p_owner_type, p_owner_id, v_number, 'attachment',
+          case when v_replaced then 'Attachment replaced' else 'Attachment added' end, '[]',
+          coalesce(public.jwms_app_user_name(), ''), v_now);
+  return jsonb_build_object('id', v_id, 'updated_at', v_now);
+end $$;
+
+create or replace function public.jwms_delete_invoice_attachment(p_owner_type text, p_owner_id text) returns void
+language plpgsql security definer set search_path = public as $$
+declare
+  v_tenant text := public.jwms_app_tenant();
+  v_role text := public.jwms_app_role();
+  v_number text;
+begin
+  if v_tenant is null then
+    perform public.jwms_deny('your login is not an active user of an active shop.');
+  end if;
+  if (p_owner_type = 'sale' and v_role not in ('admin', 'manager', 'sales'))
+     or (p_owner_type = 'purchase' and v_role not in ('admin', 'manager', 'purchase')) then
+    perform public.jwms_deny('your role cannot change this bill.');
+  end if;
+  delete from public.jwms_invoice_attachments where tenant_id = v_tenant and id = p_owner_type || ':' || p_owner_id;
+  if found then
+    select coalesce(
+      (select invoice_number from public.jwms_sales where p_owner_type = 'sale' and tenant_id = v_tenant and id = p_owner_id),
+      (select purchase_number from public.jwms_purchases where p_owner_type = 'purchase' and tenant_id = v_tenant and id = p_owner_id),
+      '') into v_number;
+    insert into public.jwms_audit_logs (tenant_id, id, entity_type, entity_id, entity_number, action, summary, changes, user_name, created_at)
+    values (v_tenant, 'aud_' || replace(gen_random_uuid()::text, '-', ''), p_owner_type, p_owner_id, v_number, 'attachment',
+            'Attachment removed', '[]', coalesce(public.jwms_app_user_name(), ''), now());
+  end if;
+end $$;
+
 
 -- ---------------------------------------------------------------------
 -- 10. Row level security: users read only their tenant's rows, and only
@@ -1412,9 +1733,11 @@ declare f text;
 begin
   foreach f in array array[
     'public.jwms_apply_changeset(jsonb)', 'public.jwms_reset_business_data()', 'public.jwms_whoami()',
+    'public.jwms_clear_transactions(boolean, boolean, boolean, boolean)',
     'public.jwms_reserve_serials(text, integer)', 'public.jwms_sa_list_tenants()',
     'public.jwms_sa_save_tenant(text, text, text, boolean)', 'public.jwms_sa_add_tenant_admin(text, text, text)',
     'public.jwms_save_item_photo(text, text, text, text, integer, integer)', 'public.jwms_delete_item_photo(text, text)',
+    'public.jwms_save_invoice_attachment(text, text, text, text, integer, integer)', 'public.jwms_delete_invoice_attachment(text, text)',
     'public.jwms_app_role()', 'public.jwms_app_tenant()', 'public.jwms_is_super_admin()', 'public.jwms_can_read(text)']
   loop
     execute format('revoke all on function %s from public, anon', f);
@@ -1438,7 +1761,7 @@ begin
   foreach t in array array['users','shop_settings','metal_rates','products','suppliers','customers','stores',
                            'serial_prefix_rules','purchases','purchase_items','sales','sale_items','returns',
                            'stock_items','payments','stock_movements','store_transfers','urd_bills',
-                           'urd_bill_items','urd_adjustments'] loop
+                           'urd_bill_items','urd_adjustments','audit_logs'] loop
     if not exists (select 1 from pg_publication_tables
                    where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'jwms_' || t) then
       begin

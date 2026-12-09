@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
+import { Pagination, usePagination } from '../components/Pagination';
 import { Download, FileSpreadsheet, Info } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { exportReportToExcel } from '../utils/excel';
-import { daysAgoISO, formatDateDisplay, formatINR, formatWeight, round2, todayISO } from '../utils/format';
+import { daysAgoISO, formatDateDisplay, formatWeight, round2, todayISO } from '../utils/format';
 import { exportReportToPdf } from '../utils/pdf';
 
 type ReportId =
@@ -17,7 +18,9 @@ type ReportId =
   | 'sales_returns'
   | 'gross_margin'
   | 'payment_modes'
-  | 'urd_usage';
+  | 'urd_usage'
+  | 'store_inventory'
+  | 'urd_bills';
 
 type DatePreset = 'today' | 'week' | 'month' | 'all' | 'custom';
 
@@ -34,7 +37,34 @@ const REPORT_LIST: { id: ReportId; label: string; usesDate: boolean }[] = [
   { id: 'gross_margin', label: '10. Basic Gross Margin Report', usesDate: true },
   { id: 'payment_modes', label: '11. Sales Payments by Mode', usesDate: true },
   { id: 'urd_usage', label: '12. URD (Old Gold) Usage Report', usesDate: true },
+  { id: 'store_inventory', label: '13. Store-wise Inventory Report', usesDate: false },
+  { id: 'urd_bills', label: '14. URD (Old Gold) Purchase Report', usesDate: true },
 ];
+
+/** Sales payment modes shown as their own columns (anything else goes under Other). */
+const SALE_MODE_COLUMNS = ['Cash', 'Pine Labs Machine', 'Bank Transfer', 'URD (Old Gold)'] as const;
+
+/** Total / subtotal rows start with this, so they can be shown in bold. */
+const isTotalRow = (row: (string | number)[]) => /^(TOTAL|Store total)/.test(String(row[0]));
+
+/**
+ * Amounts in reports are plain numbers in Indian grouping ("1,23,456.78").
+ * The currency is always INR, so it is named once in the column heading
+ * instead of on every row.
+ */
+const formatINR = (amount: number): string =>
+  new Intl.NumberFormat('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(
+    Number.isFinite(amount) ? amount : 0
+  );
+
+const AMOUNT_RE = /^-?[\d,]+\.\d{2}$/;
+
+/** "1,23,456.78" (as shown) becomes 123456.78 in Excel so it can be summed. */
+const excelValue = (cell: string | number): string | number => {
+  if (typeof cell !== 'string') return cell;
+  const t = cell.trim();
+  return AMOUNT_RE.test(t) ? Number(t.replace(/,/g, '')) : cell;
+};
 
 export const ReportsPage: React.FC = () => {
   const { db } = useStore();
@@ -81,6 +111,8 @@ export const ReportsPage: React.FC = () => {
   const reportData = useMemo(() => {
     const productById = new Map(db.products.map((p) => [p.id, p]));
     const supplierById = new Map(db.suppliers.map((s) => [s.id, s.name]));
+    const storeById = new Map(db.stores.map((s) => [s.id, s.name]));
+    const storeName = (id: string | null | undefined) => (id && storeById.get(id)) || 'No store';
 
     let columns: string[] = [];
     let rows: (string | number)[][] = [];
@@ -90,23 +122,53 @@ export const ReportsPage: React.FC = () => {
 
     if (reportId === 'daily_sales' || reportId === 'datewise_sales') {
       const sales = db.sales.filter((s) => inRange(s.sale_date));
-      columns = ['Invoice No', 'Date', 'Customer', 'Taxable (INR)', 'GST (INR)', 'Grand Total (INR)', 'Received (INR)', 'Balance (INR)'];
-      rows = sales.map((s) => [
-        s.invoice_number,
-        formatDateDisplay(s.sale_date),
-        s.customer_name,
-        formatINR(s.taxable_amount),
-        formatINR(s.gst_total),
-        formatINR(s.grand_total),
-        formatINR(s.amount_received),
-        formatINR(s.balance_due),
-      ]);
-      const totalGrand = round2(sales.reduce((sum, s) => sum + s.grand_total, 0));
-      const totalGst = round2(sales.reduce((sum, s) => sum + s.gst_total, 0));
-      const totalRec = round2(sales.reduce((sum, s) => sum + s.amount_received, 0));
-      summaryLines = [
-        `Invoices: ${sales.length}  |  Total Sales: ${formatINR(totalGrand)}  |  GST Collected: ${formatINR(totalGst)}  |  Received: ${formatINR(totalRec)}`,
+      // One row per invoice, with what was paid by each mode (later collections included).
+      const saleIds = new Set(sales.map((s) => s.id));
+      const salePays = db.payments.filter((p) => p.reference_type === 'sale' && saleIds.has(p.reference_id));
+      // The usual modes always get a column; any other mode used in the period (e.g. UPI on older bills) gets its own.
+      const modes: string[] = [...SALE_MODE_COLUMNS];
+      salePays.forEach((p) => {
+        if (!modes.includes(p.mode)) modes.push(p.mode);
+      });
+      columns = [
+        'Invoice No', 'Date', 'Customer', 'Taxable (INR)', 'GST (INR)', 'Grand Total (INR)',
+        ...modes.map((m) => `${m} (INR)`), 'Received (INR)', 'Balance (INR)',
       ];
+      const sum = { taxable: 0, gst: 0, grand: 0, received: 0, balance: 0, modes: modes.map(() => 0) };
+      rows = sales.map((s) => {
+        const pays = salePays.filter((p) => p.reference_id === s.id);
+        const modeAmounts = modes.map((m) => round2(pays.filter((p) => p.mode === m).reduce((t, p) => t + p.amount, 0)));
+        sum.taxable += s.taxable_amount;
+        sum.gst += s.gst_total;
+        sum.grand += s.grand_total;
+        sum.received += s.amount_received;
+        sum.balance += s.balance_due;
+        modeAmounts.forEach((a, i) => (sum.modes[i] += a));
+        return [
+          s.invoice_number,
+          formatDateDisplay(s.sale_date),
+          s.customer_name,
+          formatINR(s.taxable_amount),
+          formatINR(s.gst_total),
+          formatINR(s.grand_total),
+          ...modeAmounts.map(formatINR),
+          formatINR(s.amount_received),
+          formatINR(s.balance_due),
+        ];
+      });
+      if (sales.length) {
+        rows.push([
+          `TOTAL (${sales.length} invoices)`, '', '',
+          formatINR(round2(sum.taxable)), formatINR(round2(sum.gst)), formatINR(round2(sum.grand)),
+          ...sum.modes.map((a) => formatINR(round2(a))),
+          formatINR(round2(sum.received)), formatINR(round2(sum.balance)),
+        ]);
+      }
+      summaryLines = [
+        `Invoices: ${sales.length}  |  Total Sales: ${formatINR(round2(sum.grand))}  |  GST Collected: ${formatINR(round2(sum.gst))}  |  Received: ${formatINR(round2(sum.received))}`,
+        modes.map((m, i) => `${m}: ${formatINR(round2(sum.modes[i]))}`).join('  |  '),
+      ];
+      note = 'One column per payment mode. Amounts collected later against an invoice are included in its row.';
     } else if (reportId === 'purchases') {
       const purchases = db.purchases.filter(
         (p) => p.status === 'completed' && inRange(p.purchase_date)
@@ -129,11 +191,12 @@ export const ReportsPage: React.FC = () => {
       ];
     } else if (reportId === 'current_inventory') {
       const avail = db.stock_items.filter((s) => s.status === 'Available');
-      columns = ['Stock ID', 'SKU', 'Product', 'Metal / Purity', 'Weight (gm)', 'Cert / Serial No', 'Purchase Date', 'Purchase Cost (INR)'];
+      columns = ['Stock ID', 'Store', 'SKU', 'Product', 'Metal / Purity', 'Weight (gm)', 'Cert / Serial No', 'Purchase Date', 'Purchase Cost (INR)'];
       rows = avail.map((s) => {
         const p = productById.get(s.product_id);
         return [
           s.id,
+          storeName(s.store_id),
           p?.sku_code || '',
           p?.name || '',
           p ? `${p.metal} ${p.purity}` : '',
@@ -249,15 +312,22 @@ export const ReportsPage: React.FC = () => {
         const sale = saleById.get(a.sale_id);
         return inRange(sale ? sale.sale_date : a.created_at.slice(0, 10));
       });
-      columns = ['URD No', 'URD Date', 'Customer', 'Used on Invoice', 'Invoice Date', 'Amount Used (INR)', 'URD Remaining (INR)'];
+      const itemsByBill = new Map<string, typeof db.urd_bill_items>();
+      db.urd_bill_items.forEach((i) => itemsByBill.set(i.urd_bill_id, [...(itemsByBill.get(i.urd_bill_id) || []), i]));
+      columns = ['URD No', 'URD Date', 'Customer', 'Gross Wt (gm)', 'Net Wt (gm)', 'Purity', 'Used on Invoice', 'Invoice Date', 'Amount Used (INR)', 'URD Remaining (INR)'];
       rows = adjustments.map((a) => {
         const b = billById.get(a.urd_bill_id);
+        const items = itemsByBill.get(a.urd_bill_id) || [];
+        const purities = [...new Set(items.map((i) => i.purity).filter(Boolean))].join(', ');
         const sale = saleById.get(a.sale_id);
         const used = db.urd_adjustments.filter((x) => x.urd_bill_id === a.urd_bill_id).reduce((sum, x) => sum + x.amount, 0);
         return [
           b?.urd_number || a.urd_bill_id,
           b ? formatDateDisplay(b.urd_date) : '-',
           b?.customer_name || '-',
+          round2(items.reduce((s, i) => s + i.gross_weight, 0)),
+          round2(items.reduce((s, i) => s + i.net_weight, 0)),
+          purities || '-',
           sale?.invoice_number || a.sale_id,
           sale ? formatDateDisplay(sale.sale_date) : '-',
           formatINR(a.amount),
@@ -271,6 +341,81 @@ export const ReportsPage: React.FC = () => {
           .reduce((sum, b) => sum + b.total_amount, 0) - db.urd_adjustments.reduce((sum, a) => sum + a.amount, 0)
       );
       summaryLines = [`Adjustments: ${adjustments.length}  |  URD used: ${formatINR(totalUsed)}  |  Unused URD balance (all customers): ${formatINR(open)}`];
+    } else if (reportId === 'store_inventory') {
+      // Available units grouped by store, then product, with a total for each store.
+      const avail = db.stock_items.filter((s) => s.status === 'Available');
+      const byStore = new Map<string, typeof avail>();
+      avail.forEach((s) => {
+        const key = s.store_id || '';
+        byStore.set(key, [...(byStore.get(key) || []), s]);
+      });
+      const storeOrder = [...db.stores.map((s) => s.id), ''].filter((id) => byStore.has(id));
+      columns = ['Store', 'SKU', 'Product', 'Metal / Purity', 'Units', 'Gold Wt (gm)', 'Silver Wt (gm)', 'Purchase Value (INR)'];
+      const grand = { units: 0, gold: 0, silver: 0, val: 0 };
+      rows = [];
+      for (const storeId of storeOrder) {
+        const items = byStore.get(storeId)!;
+        const byProduct = new Map<string, { units: number; wt: number; val: number }>();
+        items.forEach((s) => {
+          const cur = byProduct.get(s.product_id) || { units: 0, wt: 0, val: 0 };
+          cur.units += 1;
+          cur.wt += productById.get(s.product_id)?.weight_grams || 0;
+          cur.val += s.purchase_price;
+          byProduct.set(s.product_id, cur);
+        });
+        const st = { units: 0, gold: 0, silver: 0, val: 0 };
+        for (const [productId, d] of byProduct) {
+          const p = productById.get(productId);
+          const gold = p?.metal === 'Gold' ? d.wt : 0;
+          const silver = p?.metal === 'Silver' ? d.wt : 0;
+          st.units += d.units;
+          st.gold += gold;
+          st.silver += silver;
+          st.val += d.val;
+          rows.push([
+            storeName(storeId), p?.sku_code || '', p?.name || productId, p ? `${p.metal} ${p.purity}` : '',
+            d.units, round2(gold), round2(silver), formatINR(round2(d.val)),
+          ]);
+        }
+        rows.push([`Store total: ${storeName(storeId)}`, '', '', '', st.units, round2(st.gold), round2(st.silver), formatINR(round2(st.val))]);
+        grand.units += st.units;
+        grand.gold += st.gold;
+        grand.silver += st.silver;
+        grand.val += st.val;
+      }
+      if (rows.length) {
+        rows.push(['TOTAL (all stores)', '', '', '', grand.units, round2(grand.gold), round2(grand.silver), formatINR(round2(grand.val))]);
+      }
+      summaryLines = [
+        `Stores: ${storeOrder.length}  |  Available units: ${grand.units}  |  Gold: ${formatWeight(grand.gold)}  |  Silver: ${formatWeight(grand.silver)}  |  Value: ${formatINR(round2(grand.val))}`,
+      ];
+    } else if (reportId === 'urd_bills') {
+      // One row per old-gold item bought, with weights and purity.
+      const bills = db.urd_bills.filter((b) => inRange(b.urd_date));
+      const billById = new Map(bills.map((b) => [b.id, b]));
+      const items = db.urd_bill_items.filter((i) => billById.has(i.urd_bill_id));
+      columns = ['URD No', 'Date', 'Customer', 'Mobile', 'Item', 'Gross Wt (gm)', 'Net Wt (gm)', 'Purity', 'Rate / gm (INR)', 'Amount (INR)', 'Status'];
+      const sum = { gross: 0, net: 0, amount: 0 };
+      rows = items.map((i) => {
+        const b = billById.get(i.urd_bill_id)!;
+        if (b.status === 'active') {
+          sum.gross += i.gross_weight;
+          sum.net += i.net_weight;
+          sum.amount += i.amount;
+        }
+        return [
+          b.urd_number, formatDateDisplay(b.urd_date), b.customer_name, b.customer_mobile || '-', i.description,
+          round2(i.gross_weight), round2(i.net_weight), i.purity, formatINR(i.rate_per_gram), formatINR(i.amount),
+          b.status === 'active' ? 'Active' : 'Cancelled',
+        ];
+      });
+      if (rows.length) {
+        rows.push(['TOTAL (active bills)', '', '', '', '', round2(sum.gross), round2(sum.net), '', '', formatINR(round2(sum.amount)), '']);
+      }
+      summaryLines = [
+        `URD bills: ${bills.filter((b) => b.status === 'active').length} active, ${bills.filter((b) => b.status !== 'active').length} cancelled  |  Gross: ${formatWeight(sum.gross)}  |  Net: ${formatWeight(sum.net)}  |  Value: ${formatINR(round2(sum.amount))}`,
+      ];
+      note = 'Totals leave out cancelled URD bills.';
     } else if (reportId === 'sales_returns') {
       const rets = db.returns.filter((r) => inRange(r.return_date));
       columns = ['Return No', 'Date', 'Orig Invoice', 'Customer', 'Product', 'Serial No', 'Resolution', 'Stock Action', 'Refund / Credit (INR)'];
@@ -330,12 +475,13 @@ export const ReportsPage: React.FC = () => {
   }, [db, reportId, dateRange]);
 
   const currentReportDef = REPORT_LIST.find((r) => r.id === reportId)!;
+  const reportPager = usePagination(reportData.rows, 100, reportId);
 
   const handleExportExcel = () => {
     const objects = reportData.rows.map((r) => {
       const obj: Record<string, string | number> = {};
       reportData.columns.forEach((col, i) => {
-        obj[col] = r[i] ?? '';
+        obj[col] = excelValue(r[i] ?? '');
       });
       return obj;
     });
@@ -349,7 +495,7 @@ export const ReportsPage: React.FC = () => {
   const handleExportPdf = () => {
     exportReportToPdf(
       reportData.title,
-      currentReportDef.usesDate ? `Period: ${dateRange.label}` : `As of ${formatDateDisplay(todayISO())}`,
+      `${currentReportDef.usesDate ? `Period: ${dateRange.label}` : `As of ${formatDateDisplay(todayISO())}`}  |  All amounts in INR`,
       reportData.columns,
       reportData.rows,
       reportData.summaryLines,
@@ -506,15 +652,15 @@ export const ReportsPage: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  reportData.rows.map((row, rIdx) => (
-                    <tr key={rIdx} className="hover:bg-[#FAF9F6]">
+                  reportPager.pageItems.map((row, rIdx) => (
+                    <tr key={rIdx} className={isTotalRow(row) ? 'bg-[#FAF9F6] font-semibold' : 'hover:bg-[#FAF9F6]'}>
                       {row.map((cell, cIdx) => (
                         <td
                           key={cIdx}
                           className={`px-3.5 py-2.5 text-zinc-800 ${
                             String(cell).length <= 40 ? 'whitespace-nowrap' : 'min-w-[220px]'
                           } ${
-                            String(cell).includes('₹') || typeof cell === 'number'
+                            AMOUNT_RE.test(String(cell)) || typeof cell === 'number'
                               ? 'font-mono-num'
                               : ''
                           }`}
@@ -527,6 +673,7 @@ export const ReportsPage: React.FC = () => {
                 )}
               </tbody>
             </table>
+            <Pagination pager={reportPager} className="border-t border-slate-100" />
           </div>
         </div>
       </section>

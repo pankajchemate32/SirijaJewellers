@@ -146,7 +146,7 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
 
       {/* Rendered Invoice Document */}
       {format === 'A4' ? (
-        <div className="rounded-xl border border-[#E7E5E0] bg-white p-6 sm:p-8">
+        <div className="rounded-xl border border-[#E7E5E0] bg-white p-6 sm:p-8 print:rounded-none print:border-0 print:p-0">
           <div className="flex flex-col justify-between gap-4 border-b border-[#E7E5E0] pb-5 sm:flex-row">
             <div className="flex items-start gap-3">
               {shop.logo_data_url && <img src={shop.logo_data_url} alt="" className="h-14 w-14 shrink-0 object-contain" />}
@@ -174,9 +174,6 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
               <div className="mt-0.5 text-xs text-zinc-600">
                 Date: {formatDateDisplay(sale.sale_date)}
               </div>
-              <div className="mt-0.5 text-xs text-zinc-500">
-                {sale.tax_mode === 'IGST' ? 'Inter-State (IGST)' : 'Intra-State (CGST + SGST)'}
-              </div>
             </div>
           </div>
 
@@ -200,33 +197,33 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
             </div>
           </div>
 
-          <div className="mt-4 overflow-x-auto">
-            <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+          <div className="mt-4 overflow-x-auto print:overflow-visible">
+            <table className="w-full min-w-[640px] border-collapse text-left text-xs print:min-w-0 print:text-[10px]">
               <thead>
                 <tr className="border-b border-[#E7E5E0] bg-[#FAF9F6] text-zinc-600">
-                  <th className="px-3 py-2.5 font-medium">#</th>
-                  <th className="px-3 py-2.5 font-medium">Product &amp; Cert/Serial</th>
-                  <th className="px-3 py-2.5 font-medium">HSN</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Weight</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Rate/gm</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Making</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Disc.</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Taxable</th>
-                  <th className="px-3 py-2.5 text-right font-medium">GST</th>
-                  <th className="px-3 py-2.5 text-right font-medium">Total</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 font-medium">#</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 font-medium">Product &amp; Cert/Serial</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 font-medium">HSN</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">Weight</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">Rate/gm</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">Making</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">Disc.</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">Taxable</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">GST</th>
+                  <th className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-medium">Total</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F0EFEA]">
                 {items.map((item, idx) => (
                   <tr key={item.id} className={item.returned ? 'bg-red-50/40 line-through opacity-75' : ''}>
-                    <td className="px-3 py-2.5 font-mono-num text-zinc-500">{idx + 1}</td>
-                    <td className="px-3 py-2.5">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 font-mono-num text-zinc-500">{idx + 1}</td>
+                    <td className="min-w-[200px] px-3 py-2.5 print:px-1.5 print:py-1.5">
                       <div className="flex items-center gap-2.5">
                         {linePhotos.get(item.id) && (
                           <img
                             src={linePhotos.get(item.id)!.data_url}
                             alt={item.product_name}
-                            className="h-11 w-11 shrink-0 rounded-md border border-[#E7E5E0] bg-white object-cover"
+                            className="h-11 w-11 print:h-8 print:w-8 shrink-0 rounded-md border border-[#E7E5E0] bg-white object-cover"
                           />
                         )}
                         <div className="min-w-0">
@@ -239,26 +236,27 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
                         </div>
                       </div>
                     </td>
-                    <td className="px-3 py-2.5 font-mono-num text-zinc-600">{item.hsn_code}</td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-zinc-800">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 font-mono-num text-zinc-600">{item.hsn_code}</td>
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap text-zinc-800">
                       {item.weight_grams}g
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-zinc-800">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap text-zinc-800">
                       {formatINR(item.rate_per_gram)}
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-zinc-800">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap text-zinc-800">
                       {formatINR(item.making_charges)}
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-zinc-600">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap text-zinc-600">
                       {item.discount > 0 ? formatINR(item.discount) : '-'}
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-zinc-800">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap text-zinc-800">
                       {formatINR(item.taxable_amount)}
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num text-zinc-600">
-                      {formatINR(item.gst_amount)} ({item.gst_rate}%)
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap text-zinc-600">
+                      {formatINR(item.gst_amount)}
+                      <div className="text-[10px] text-zinc-500">{item.gst_rate}%</div>
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono-num font-semibold text-zinc-900">
+                    <td className="px-3 py-2.5 print:px-1.5 print:py-1.5 text-right font-mono-num whitespace-nowrap font-semibold text-zinc-900">
                       {formatINR(item.line_total)}
                     </td>
                   </tr>

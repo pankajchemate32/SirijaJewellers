@@ -40,6 +40,7 @@ export const SECTION_ROLES: Record<NavSection, UserRole[]> = {
   inventory: BUY,
   masters: MGMT,
   reports: MGMT,
+  audit: ['admin'],
   // Managers open Settings for rates, users and backups; only Admin can change application settings.
   settings: MGMT,
 };
@@ -51,6 +52,7 @@ export type Action =
   | 'rates.edit'
   | 'data.replace' // load sample data / restore backup
   | 'stock.adjust'
+  | 'stock.quickAdd' // add a missing item to stock from a sales bill
   | 'stock.move'
   | 'purchase.create'
   | 'purchase.reverse'
@@ -58,7 +60,9 @@ export type Action =
   | 'urd.create'
   | 'urd.cancel'
   | 'stores.manage'
-  | 'reports.view';
+  | 'reports.view'
+  | 'bill.edit' // change a saved sales bill or completed purchase
+  | 'audit.view';
 
 const ACTION_ROLES: Record<Action, UserRole[]> = {
   'settings.edit': ['admin'],
@@ -67,6 +71,7 @@ const ACTION_ROLES: Record<Action, UserRole[]> = {
   'rates.edit': MGMT,
   'data.replace': ['admin'],
   'stock.adjust': MGMT,
+  'stock.quickAdd': SELL,
   'stock.move': BUY,
   'purchase.create': BUY,
   'purchase.reverse': MGMT,
@@ -75,6 +80,8 @@ const ACTION_ROLES: Record<Action, UserRole[]> = {
   'urd.cancel': MGMT,
   'stores.manage': MGMT,
   'reports.view': MGMT,
+  'bill.edit': ['admin'],
+  'audit.view': ['admin'],
 };
 
 /** Reads the old role names saved before roles were split. */
@@ -103,6 +110,7 @@ export const NAV_ORDER: NavSection[] = [
   'suppliers',
   'masters',
   'reports',
+  'audit',
   'settings',
 ];
 
@@ -140,6 +148,8 @@ export const TABLE_READ_ROLES: Record<string, UserRole[]> = {
   urd_bills: SELL,
   urd_bill_items: SELL,
   urd_adjustments: SELL,
+  audit_logs: ['admin'],
+  invoice_attachments: ALL,
   serial_counters: [], // Online Mode: server only
 };
 

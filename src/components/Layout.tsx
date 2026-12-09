@@ -4,6 +4,7 @@ import {
   BarChart3,
   Boxes,
   Building2,
+  History,
   CheckCircle2,
   Coins,
   Warehouse,
@@ -39,6 +40,7 @@ const NAV_ITEMS: { id: NavSection; label: string; icon: React.ComponentType<{ cl
   { id: 'suppliers', label: 'Suppliers', icon: Building2 },
   { id: 'masters', label: 'Masters', icon: Warehouse },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
+  { id: 'audit', label: 'Audit Log', icon: History },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -52,6 +54,7 @@ const SECTION_TITLES: Record<NavSection, string> = {
   customers: 'Customers',
   suppliers: 'Suppliers',
   reports: 'Business Reports',
+  audit: 'Audit Log',
   settings: 'Settings',
 };
 
@@ -296,7 +299,7 @@ export const Layout: React.FC<LayoutProps> = ({ activeSection, onNavigate, child
           </div>
         </header>
 
-        <main className="w-full flex-1 px-5 py-6 sm:px-7">{children}</main>
+        <main className="w-full flex-1 px-5 py-6 sm:px-7 print:p-0">{children}</main>
       </div>
 
       {syncState.error && (

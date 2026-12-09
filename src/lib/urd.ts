@@ -79,7 +79,25 @@ export function allocateUrd(
   return { ok: true, allocations };
 }
 
-/** URD line amount: net weight x rate. */
-export function urdLineAmount(netWeight: number, ratePerGram: number): number {
-  return round2((Number(netWeight) || 0) * (Number(ratePerGram) || 0));
+/**
+ * The tunch (fine gold %) in a URD line's purity text.
+ * "91.6" → 91.6, "916" → 91.6, "22K" → 91.67, "22K (916)" → 91.6.
+ * Blank or unreadable → 100, so the amount is plain net weight x rate.
+ */
+export function urdTunchPercent(purity: string | undefined | null): number {
+  const text = String(purity ?? '').trim();
+  if (!text) return 100;
+  const karat = /^(\d{1,2}(?:\.\d+)?)\s*(k|kt|karat|carat)$/i.exec(text);
+  if (karat) return Math.min(100, (parseFloat(karat[1]) / 24) * 100);
+  const numbers = text.match(/\d+(?:\.\d+)?/g);
+  if (!numbers) return 100;
+  let n = parseFloat(numbers[numbers.length - 1]);
+  if (n > 100) n = n / 10; // per-mille, e.g. 916 or 999.9
+  return n > 0 && n <= 100 ? n : 100;
+}
+
+/** URD line amount: net weight x rate x tunch %. */
+export function urdLineAmount(netWeight: number, ratePerGram: number, purity?: string): number {
+  const tunch = purity === undefined ? 100 : urdTunchPercent(purity);
+  return round2((Number(netWeight) || 0) * (Number(ratePerGram) || 0) * (tunch / 100));
 }

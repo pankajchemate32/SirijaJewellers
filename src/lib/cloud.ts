@@ -55,7 +55,16 @@ async function fetchTable(client: SupabaseClient, table: TableName): Promise<Rec
     let q = client.from(dbTable(table)).select('*').range(from, from + PAGE - 1);
     if (table !== 'shop_settings') q = q.order('created_at', { ascending: false }).order('id');
     const { data, error } = await q;
-    if (error) throw new Error(`Could not load ${table}: ${error.message}`);
+    if (error) {
+      // PGRST205 = the table is not in the database yet: the app is newer than the database setup.
+      if (error.code === 'PGRST205' || /could not find the table/i.test(error.message)) {
+        throw new Error(
+          `The database is not updated for this version of the app (table ${dbTable(table)} is missing). ` +
+            'Run supabase/schema.sql again in the Supabase SQL editor, then sign in again.'
+        );
+      }
+      throw new Error(`Could not load ${table}: ${error.message}`);
+    }
     all.push(...(data || []));
     if (!data || data.length < PAGE) break;
   }

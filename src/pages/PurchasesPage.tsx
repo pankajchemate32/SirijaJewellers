@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Pagination, usePagination } from '../components/Pagination';
 import {
   CheckCircle2,
   Coins,
@@ -13,6 +14,11 @@ import {
   Wand2,
 } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { BillHistory } from '../components/BillHistory';
+import { InvoiceAttachmentPanel } from '../components/InvoiceAttachment';
+import { purchaseEditBlocker } from '../lib/billEdit';
+import { PurchaseView } from '../components/PurchaseView';
+import { QuickAddProductModal } from '../components/QuickAddItem';
 import { useStore } from '../context/StoreContext';
 import { matchSerialRule } from '../lib/serials';
 import { CASH_BANK_MODES, PaymentMode, Purchase, TaxMode } from '../types/database';
@@ -40,6 +46,8 @@ export const PurchasesPage: React.FC = () => {
     currentUser,
     getLatestRate,
     savePurchase,
+    updatePurchase,
+    waitForSave,
     deleteDraftPurchase,
     reverseCompletedPurchase,
     recordPurchasePayment,
@@ -47,7 +55,14 @@ export const PurchasesPage: React.FC = () => {
     allowed,
   } = useStore();
 
-  const [mode, setMode] = useState<'list' | 'form'>('list');
+  const [mode, setMode] = useState<'list' | 'form' | 'view'>('list');
+  /** Purchase shown on the View screen. */
+  const [viewingId, setViewingId] = useState<string | null>(null);
+  /** Admin edit of a completed purchase (drafts use editingId alone). */
+  const [editingCompleted, setEditingCompleted] = useState(false);
+  /** Purchase line that is waiting for a product added from the form ("+ New product"). */
+  const [quickAddForLine, setQuickAddForLine] = useState<string | null>(null);
+  const canEditBills = allowed('bill.edit');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'completed' | 'draft' | 'reversed'>('ALL');
 
@@ -124,6 +139,7 @@ export const PurchasesPage: React.FC = () => {
 
   const openNewPurchase = () => {
     setEditingId(undefined);
+    setEditingCompleted(false);
     setSupplierId(db.suppliers[0]?.id || '');
     setSupplierInvNo('');
     setPurchaseDate(todayISO());
@@ -144,6 +160,9 @@ export const PurchasesPage: React.FC = () => {
   const openEditDraft = (p: Purchase) => {
     const pItems = db.purchase_items.filter((pi) => pi.purchase_id === p.id);
     setEditingId(p.id);
+    setEditingCompleted(p.status === 'completed');
+    const firstUnit = db.stock_items.find((s) => s.purchase_id === p.id);
+    if (firstUnit?.store_id) setStoreId(firstUnit.store_id);
     setSupplierId(p.supplier_id);
     setSupplierInvNo(p.supplier_invoice_number);
     setPurchaseDate(p.purchase_date);
@@ -192,21 +211,6 @@ export const PurchasesPage: React.FC = () => {
         return { ...l, serialText: generated.join(', ') };
       })
     );
-  };
-
-  const handleAttachment = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 2 * 1024 * 1024) {
-      setFormError('Attachment file must be under 2 MB for local storage.');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      setAttachmentName(file.name);
-      setAttachmentDataUrl(typeof reader.result === 'string' ? reader.result : undefined);
-    };
-    reader.readAsDataURL(file);
   };
 
   const purchaseTotals = useMemo(() => {
@@ -259,6 +263,44 @@ export const PurchasesPage: React.FC = () => {
         setLines(finalLines);
       }
     }
+    if (editingCompleted && editingId) {
+      const upd = updatePurchase(editingId, {
+        store_id: storeId || null,
+        supplier_id: supplierId,
+        supplier_invoice_number: supplierInvNo,
+        purchase_date: purchaseDate,
+        tax_mode: taxMode,
+        gst_rate: gstRate,
+        payment_mode: paymentMode,
+        amount_paid: purchaseTotals.paid,
+        notes,
+        confirmImmediately: true,
+        items: lines.map((l) => ({
+          product_id: l.product_id,
+          quantity: l.quantity,
+          rate_per_gram: l.rate_per_gram,
+          making_charges: l.making_charges,
+          discount: l.discount,
+          gst_rate: gstRate,
+          serial_numbers: parseSerials(l.serialText),
+        })),
+      });
+      if (!upd.ok) {
+        setFormError(upd.error || 'Could not save the changes.');
+        return;
+      }
+      setSaving(true);
+      const ok = await waitForSave();
+      setSaving(false);
+      if (!ok) {
+        setFormError('The changes were NOT saved. The data has been reloaded; check the purchase and try again.');
+        return;
+      }
+      setViewingId(editingId);
+      setEditingCompleted(false);
+      setMode('view');
+      return;
+    }
     const res = savePurchase({
       store_id: storeId || null,
       id: editingId,
@@ -304,6 +346,7 @@ export const PurchasesPage: React.FC = () => {
       );
     });
   }, [db.purchases, search, statusFilter, supplierById]);
+  const purchasePager = usePagination(filteredPurchases);
 
   const handleRecordSupplierPay = (e: React.FormEvent) => {
     e.preventDefault();
@@ -322,9 +365,36 @@ export const PurchasesPage: React.FC = () => {
     }
   };
 
+  const viewing = mode === 'view' && viewingId ? db.purchases.find((x) => x.id === viewingId) || null : null;
+
   return (
     <div className="space-y-6">
-      {mode === 'list' ? (
+      {quickAddForLine && (
+        <QuickAddProductModal
+          onClose={() => setQuickAddForLine(null)}
+          onAdded={(p) => {
+            const rate = round2(getLatestRate(p.metal) * 0.97);
+            setLines((prev) =>
+              prev.map((l) => (l.key === quickAddForLine ? { ...l, product_id: p.id, rate_per_gram: rate } : l))
+            );
+            setQuickAddForLine(null);
+          }}
+        />
+      )}
+      {mode === 'view' && viewing ? (
+        <PurchaseView
+          purchase={viewing}
+          canEdit={canEditBills && !purchaseEditBlocker(db, viewing.id)}
+          editBlocker={canEditBills ? purchaseEditBlocker(db, viewing.id) : null}
+          onBack={() => {
+            setViewingId(null);
+            setMode('list');
+          }}
+          onEdit={() => openEditDraft(viewing)}
+          canAttach={allowed('purchase.create')}
+          canSeeHistory={allowed('audit.view')}
+        />
+      ) : mode !== 'form' ? (
         <>
           {/* Full-width 4-Card Summary Strip */}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -536,7 +606,7 @@ export const PurchasesPage: React.FC = () => {
                     </td>
                   </tr>
                 ) : (
-                  filteredPurchases.map((p) => {
+                  purchasePager.pageItems.map((p) => {
                     const unitCount = db.purchase_items
                       .filter((pi) => pi.purchase_id === p.id)
                       .reduce((sum, pi) => sum + pi.quantity, 0);
@@ -595,6 +665,25 @@ export const PurchasesPage: React.FC = () => {
                           )}
                         </td>
                         <td className="px-5 py-3.5 text-right whitespace-nowrap text-xs font-semibold">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setViewingId(p.id);
+                              setMode('view');
+                            }}
+                            className="mr-3 text-[#B47A0E] hover:underline"
+                          >
+                            View
+                          </button>
+                          {p.status === 'completed' && canEditBills && (
+                            <button
+                              type="button"
+                              onClick={() => openEditDraft(p)}
+                              className="mr-3 text-slate-700 hover:underline"
+                            >
+                              Edit
+                            </button>
+                          )}
                           {p.status === 'draft' && (
                             <>
                               <button
@@ -649,6 +738,7 @@ export const PurchasesPage: React.FC = () => {
                 )}
               </tbody>
             </table>
+            <Pagination pager={purchasePager} className="border-t border-slate-100" />
           </div>
         </>
       ) : (
@@ -657,7 +747,11 @@ export const PurchasesPage: React.FC = () => {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-4">
             <div>
               <h2 className="font-display text-xl font-semibold text-slate-900">
-                {editingId ? 'Edit Draft Purchase' : 'Record New Bullion Purchase'}
+                {editingCompleted
+                  ? `Edit Purchase ${db.purchases.find((x) => x.id === editingId)?.purchase_number || ''} (Admin)`
+                  : editingId
+                    ? 'Edit Draft Purchase'
+                    : 'Record New Bullion Purchase'}
               </h2>
               <p className="mt-0.5 text-sm text-slate-500">
                 Confirming automatically creates individual serial-tracked stock units with exact
@@ -666,10 +760,16 @@ export const PurchasesPage: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => setMode('list')}
+              onClick={() => {
+                if (editingCompleted && editingId) {
+                  setViewingId(editingId);
+                  setEditingCompleted(false);
+                  setMode('view');
+                } else setMode('list');
+              }}
               className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
             >
-              ← Back to Purchases
+              {editingCompleted ? '← Cancel edit' : '← Back to Purchases'}
             </button>
           </div>
 
@@ -736,19 +836,17 @@ export const PurchasesPage: React.FC = () => {
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-slate-700">
-                Supplier Invoice PDF / Image
-              </label>
-              <label className="mt-1 flex cursor-pointer items-center gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2.5 text-xs font-medium text-slate-700 hover:border-[#C88A12] hover:bg-amber-50/40">
-                <FileText className="h-4 w-4 text-[#B47A0E]" />
-                <span className="truncate">{attachmentName || 'Attach invoice (optional)'}</span>
-                <input
-                  type="file"
-                  accept=".pdf,image/*"
-                  onChange={handleAttachment}
-                  className="hidden"
-                />
-              </label>
+              <label className="block text-xs font-semibold text-slate-700">Bill Photo</label>
+              {attachmentName ? (
+                <p className="mt-1 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
+                  <FileText className="h-4 w-4 shrink-0 text-[#B47A0E]" />
+                  <span className="truncate">Earlier file: {attachmentName}</span>
+                </p>
+              ) : (
+                <p className="mt-1 rounded-lg border border-dashed border-slate-300 px-3 py-2.5 text-xs text-slate-500">
+                  After saving, attach a photo from the purchase's View screen.
+                </p>
+              )}
             </div>
           </div>
 
@@ -780,9 +878,18 @@ export const PurchasesPage: React.FC = () => {
                 >
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-6">
                     <div className="lg:col-span-2">
-                      <label className="block text-xs font-semibold text-slate-600">
-                        Product #{index + 1}
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-xs font-semibold text-slate-600">
+                          Product #{index + 1}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setQuickAddForLine(line.key)}
+                          className="text-xs font-semibold text-[#B4780C] hover:underline"
+                        >
+                          + New product
+                        </button>
+                      </div>
                       <select
                         value={line.product_id}
                         onChange={(e) => {
@@ -1100,21 +1207,34 @@ export const PurchasesPage: React.FC = () => {
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-200 pt-4">
-            <button
-              type="button"
-              onClick={() => submitPurchase(false)}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Save as Draft
-            </button>
-            <button
-              type="button"
-              onClick={() => submitPurchase(true)}
-              disabled={saving}
-              className="rounded-lg bg-[#C88A12] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#AE750B] disabled:opacity-60"
-            >
-              {saving ? 'Getting serial numbers…' : 'Confirm Purchase & Add Stock'}
-            </button>
+            {editingCompleted ? (
+              <button
+                type="button"
+                onClick={() => submitPurchase(true)}
+                disabled={saving}
+                className="rounded-lg bg-[#C88A12] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#AE750B] disabled:opacity-60"
+              >
+                {saving ? 'Saving…' : 'Save Changes'}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => submitPurchase(false)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Save as Draft
+                </button>
+                <button
+                  type="button"
+                  onClick={() => submitPurchase(true)}
+                  disabled={saving}
+                  className="rounded-lg bg-[#C88A12] px-5 py-2.5 text-sm font-semibold text-white shadow-sm hover:bg-[#AE750B] disabled:opacity-60"
+                >
+                  {saving ? 'Getting serial numbers…' : 'Confirm Purchase & Add Stock'}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Pagination, usePagination } from '../components/Pagination';
 import { ChevronDown, ChevronUp, Plus, Search } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { PaymentMode, Supplier, SupplierType } from '../types/database';
@@ -88,6 +89,7 @@ export const SuppliersPage: React.FC = () => {
         };
       });
   }, [db.suppliers, db.purchases, search]);
+  const supplierPager = usePagination(supplierSummaries);
 
   const totalPayable = useMemo(
     () =>
@@ -258,7 +260,7 @@ export const SuppliersPage: React.FC = () => {
             </tr>
           </thead>
           <tbody className="divide-y divide-[#F0EFEA]">
-            {supplierSummaries.map(({ supplier, purchases, purchaseCount, totalPurchased, outstanding }) => {
+            {supplierPager.pageItems.map(({ supplier, purchases, purchaseCount, totalPurchased, outstanding }) => {
               const isExpanded = expandedId === supplier.id;
               return (
                 <React.Fragment key={supplier.id}>
@@ -434,6 +436,7 @@ export const SuppliersPage: React.FC = () => {
             })}
           </tbody>
         </table>
+        <Pagination pager={supplierPager} className="border-t border-slate-100" />
       </div>
     </div>
   );

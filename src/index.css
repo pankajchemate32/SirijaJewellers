@@ -31,6 +31,10 @@
   font-variant-numeric: tabular-nums;
 }
 
+@page {
+  margin: 10mm;
+}
+
 @media print {
   body {
     background: #ffffff !important;

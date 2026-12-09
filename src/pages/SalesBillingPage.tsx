@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Pagination, usePagination } from '../components/Pagination';
 import {
   Barcode,
   CheckCircle2,
   ChevronDown,
+  Pencil,
   Plus,
   Receipt,
   RotateCcw,
@@ -13,7 +15,12 @@ import {
   X,
 } from 'lucide-react';
 import { InvoicePreview } from '../components/InvoicePreview';
+import { InvoiceAttachmentPanel } from '../components/InvoiceAttachment';
+import { BillHistory } from '../components/BillHistory';
+import { saleEditBlocker } from '../lib/billEdit';
+import { remainingForLastRow, splitDifference } from '../lib/payments';
 import { ItemPhotoThumb, PhotoThumb } from '../components/ItemPhoto';
+import { QuickAddStockModal } from '../components/QuickAddItem';
 import { useItemPhoto } from '../context/PhotoContext';
 import { useStore } from '../context/StoreContext';
 import { customerUrdBalance } from '../lib/urd';
@@ -21,10 +28,12 @@ import {
   CASH_BANK_MODES,
   Payment,
   PaymentMode,
+  Product,
   ReturnResolution,
   Sale,
   SALE_PAYMENT_MODES,
   SaleItem,
+  StockItem,
   TaxMode,
   URD_MODE,
 } from '../types/database';
@@ -75,8 +84,14 @@ const CATEGORY_OPTIONS: { id: CategoryFilter; label: string }[] = [
 ];
 
 export const SalesBillingPage: React.FC = () => {
-  const { db, getLatestRate, createSale, recordSalePayment, processReturn, waitForSave } = useStore();
+  const { db, getLatestRate, createSale, updateSale, recordSalePayment, processReturn, waitForSave, allowed } = useStore();
+  const canEditBills = allowed('bill.edit');
+  const canQuickAdd = allowed('stock.quickAdd');
+  const [showQuickAdd, setShowQuickAdd] = useState(false);
   const [savingBill, setSavingBill] = useState(false);
+  /** Admin edit of a saved invoice: the POS form then changes that invoice instead of making a new one. */
+  const [editingSaleId, setEditingSaleId] = useState<string | null>(null);
+  const editingSale = editingSaleId ? db.sales.find((s) => s.id === editingSaleId) || null : null;
   const [activeTab, setActiveTab] = useState<SalesTab>('pos');
 
   // --- POS CUSTOMER STATE ---
@@ -115,6 +130,8 @@ export const SalesBillingPage: React.FC = () => {
     { id: 'p1', mode: 'Cash', amount: '', notes: '' },
   ]);
   const [autoFillFullPayment, setAutoFillFullPayment] = useState(true);
+  /** Split payment: the last row shows the balance automatically until the user types into it. */
+  const [lastRowManual, setLastRowManual] = useState(false);
   const [posError, setPosError] = useState('');
 
   const [completedBill, setCompletedBill] = useState<{
@@ -161,9 +178,13 @@ export const SalesBillingPage: React.FC = () => {
     [db.products]
   );
 
+  // While editing an invoice, its own coins count as available too (they can be removed and added back).
   const availableStock = useMemo(
-    () => db.stock_items.filter((s) => s.status === 'Available'),
-    [db.stock_items]
+    () =>
+      db.stock_items.filter(
+        (s) => s.status === 'Available' || (!!editingSaleId && s.status === 'Sold' && s.sale_id === editingSaleId)
+      ),
+    [db.stock_items, editingSaleId]
   );
 
   const cartStockIds = useMemo(() => new Set(cart.map((c) => c.stock_item_id)), [cart]);
@@ -266,6 +287,13 @@ export const SalesBillingPage: React.FC = () => {
     if (!stock || cartStockIds.has(stockId)) return;
     const product = productById.get(stock.product_id);
     if (!product) return;
+    addUnitToCart(stock, product);
+  };
+
+  /** Adds one unit to the bill (also used right after a missing item is added to stock). */
+  const addUnitToCart = (stock: StockItem, product: Product) => {
+    const stockId = stock.id;
+    if (cartStockIds.has(stockId)) return;
 
     const latestRate = getLatestRate(product.metal);
     const defaultMaking =
@@ -374,9 +402,17 @@ export const SalesBillingPage: React.FC = () => {
   }, [cart, gstRate, taxMode]);
 
   // URD (old gold) balance of the selected saved customer, usable as a payment mode on this bill.
+  // When editing, the URD this invoice already uses counts as available again.
   const urdBalance = useMemo(
-    () => (selectedCustomerId ? customerUrdBalance(selectedCustomerId, db.urd_bills, db.urd_adjustments) : 0),
-    [selectedCustomerId, db.urd_bills, db.urd_adjustments]
+    () =>
+      selectedCustomerId
+        ? customerUrdBalance(
+            selectedCustomerId,
+            db.urd_bills,
+            editingSaleId ? db.urd_adjustments.filter((a) => a.sale_id !== editingSaleId) : db.urd_adjustments
+          )
+        : 0,
+    [selectedCustomerId, db.urd_bills, db.urd_adjustments, editingSaleId]
   );
 
   const effectivePayments = useMemo(() => {
@@ -384,11 +420,21 @@ export const SalesBillingPage: React.FC = () => {
       const full = payments[0].mode === URD_MODE ? Math.min(urdBalance, totals.grandTotal) : totals.grandTotal;
       return [{ ...payments[0], numericAmount: round2(full) }];
     }
-    return payments.map((p) => ({
+    const rows = payments.map((p) => ({
       ...p,
       numericAmount: Math.max(0, round2(parseFloat(p.amount) || 0)),
     }));
-  }, [payments, autoFillFullPayment, totals.grandTotal, urdBalance]);
+    // Split: the last row is the balance left after the other rows.
+    if (rows.length > 1 && !lastRowManual) {
+      const last = rows.length - 1;
+      rows[last] = {
+        ...rows[last],
+        numericAmount: remainingForLastRow(totals.grandTotal, rows.slice(0, last).map((r) => r.numericAmount)),
+      };
+    }
+    return rows;
+  }, [payments, autoFillFullPayment, lastRowManual, totals.grandTotal, urdBalance]);
+  const splitGap = payments.length > 1 ? splitDifference(totals.grandTotal, effectivePayments.map((p) => p.numericAmount)) : 0;
   const urdUsedOnBill = round2(effectivePayments.filter((p) => p.mode === URD_MODE).reduce((s, p) => s + p.numericAmount, 0));
   const urdOverBalance = urdUsedOnBill > urdBalance + 0.005;
 
@@ -428,26 +474,14 @@ export const SalesBillingPage: React.FC = () => {
   const balanceDue = round2(Math.max(0, totals.grandTotal - totalReceived));
 
   const addSplitPaymentRow = () => {
+    // Every row keeps what it shows now; the new last row then shows the balance.
+    const shown = effectivePayments.map((p) => (p.numericAmount > 0 ? String(p.numericAmount) : p.amount));
     setAutoFillFullPayment(false);
-    const firstAmount =
-      payments.length === 1 && !payments[0].amount
-        ? String(round2(totals.grandTotal / 2))
-        : payments[0].amount;
-    const rem = Math.max(0, round2(totals.grandTotal - (parseFloat(firstAmount) || 0)));
-    setPayments((prev) => {
-      const updated = prev.map((p, idx) =>
-        idx === 0 && !p.amount ? { ...p, amount: firstAmount } : p
-      );
-      return [
-        ...updated,
-        {
-          id: `p_${Date.now()}`,
-          mode: 'Cash',
-          amount: rem > 0 ? String(rem) : '',
-          notes: '',
-        },
-      ];
-    });
+    setLastRowManual(false);
+    setPayments((prev) => [
+      ...prev.map((p, idx) => ({ ...p, amount: shown[idx] ?? p.amount })),
+      { id: `p_${Date.now()}`, mode: 'Cash', amount: '', notes: '' },
+    ]);
   };
 
   const resetPosForm = () => {
@@ -472,8 +506,63 @@ export const SalesBillingPage: React.FC = () => {
     setBillNotes('');
     setPayments([{ id: 'p1', mode: 'Cash', amount: '', notes: '' }]);
     setAutoFillFullPayment(true);
+    setLastRowManual(false);
     setPosError('');
     setCompletedBill(null);
+    setEditingSaleId(null);
+  };
+
+  /** Admin: load a saved invoice into the billing form to change it. */
+  const startEditSale = (saleId: string) => {
+    const sale = db.sales.find((s) => s.id === saleId);
+    if (!sale) return;
+    const blocker = saleEditBlocker(db, saleId);
+    if (blocker) {
+      setPosError(blocker);
+      return;
+    }
+    const items = db.sale_items.filter((i) => i.sale_id === saleId);
+    const pays = db.payments.filter((p) => p.reference_type === 'sale' && p.reference_id === saleId);
+    const customer = sale.customer_id ? db.customers.find((c) => c.id === sale.customer_id) : undefined;
+    resetPosForm();
+    setEditingSaleId(saleId);
+    setSaleDate(sale.sale_date);
+    setSelectedCustomerId(customer ? customer.id : null);
+    setCustomerName(sale.customer_name);
+    setCustomerMobile(sale.customer_mobile);
+    setCustomerTaxId(sale.customer_gstin || sale.customer_pan || '');
+    setCustomerAddress(sale.customer_address || '');
+    setSaveNewCustomer(!sale.is_walk_in && !customer);
+    setTaxMode(sale.tax_mode);
+    setGstRate(sale.gst_rate);
+    setBillNotes(sale.notes);
+    setCart(
+      items.map((i) => ({
+        stock_item_id: i.stock_item_id,
+        serial_number: i.serial_number,
+        product_id: i.product_id,
+        product_name: i.product_name,
+        sku_code: i.sku_code,
+        metal: i.metal,
+        purity: i.purity,
+        weight_grams: i.weight_grams,
+        hsn_code: i.hsn_code,
+        rate_per_gram: i.rate_per_gram,
+        making_charges: i.making_charges,
+        discount: i.discount,
+        gst_rate: i.gst_rate,
+      }))
+    );
+    // Saved payments keep their amounts as they are (the user changes them on purpose).
+    setAutoFillFullPayment(false);
+    setLastRowManual(true);
+    setPayments(
+      pays.length
+        ? pays.map((p) => ({ id: `ex_${p.id}`, mode: p.mode, amount: String(p.amount), notes: p.reference_no || '' }))
+        : [{ id: 'p1', mode: 'Cash', amount: '0', notes: '' }]
+    );
+    setViewingSaleId(null);
+    setActiveTab('pos');
   };
 
   const handleSaveBill = async () => {
@@ -505,7 +594,7 @@ export const SalesBillingPage: React.FC = () => {
       }
     }
 
-    const res = createSale({
+    const saleInput = {
       sale_date: saleDate,
       customer_id: selectedCustomerId,
       customer_name: customerName.trim(),
@@ -531,8 +620,31 @@ export const SalesBillingPage: React.FC = () => {
           amount: p.numericAmount,
           reference_no: p.mode === URD_MODE ? '' : p.notes,
           notes: '',
+          existing_id: p.id.startsWith('ex_') ? p.id.slice(3) : undefined,
         })),
-    });
+    };
+
+    if (editingSaleId) {
+      const editedId = editingSaleId;
+      const upd = updateSale(editedId, saleInput);
+      if (!upd.ok) {
+        setPosError(upd.error || 'Could not save the changes.');
+        return;
+      }
+      setSavingBill(true);
+      const ok = await waitForSave();
+      setSavingBill(false);
+      if (!ok) {
+        setPosError('The changes were NOT saved. The invoice has been reloaded; check it and try again.');
+        return;
+      }
+      resetPosForm();
+      setActiveTab('history');
+      setViewingSaleId(editedId);
+      return;
+    }
+
+    const res = createSale(saleInput);
 
     if (!res.ok || !res.sale) {
       setPosError(res.error || 'Could not save invoice.');
@@ -571,6 +683,8 @@ export const SalesBillingPage: React.FC = () => {
       );
     });
   }, [db.sales, db.sale_items, historyQuery]);
+  const salesPager = usePagination(filteredSales);
+  const returnsPager = usePagination(db.returns);
 
   const viewingSale = useMemo(() => {
     if (!viewingSaleId) return null;
@@ -650,9 +764,15 @@ export const SalesBillingPage: React.FC = () => {
   };
 
   // New bills: Cash, Pine Labs Machine, Bank Transfer, and URD (Old Gold) only when the customer has a balance.
-  const enabledModes = SALE_PAYMENT_MODES.filter(
-    (m) => (db.shop_settings.enabled_payment_modes.includes(m) || m === URD_MODE) && (m !== URD_MODE || urdBalance > 0)
-  );
+  const enabledModes: PaymentMode[] = [
+    ...SALE_PAYMENT_MODES.filter(
+      (m) => (db.shop_settings.enabled_payment_modes.includes(m) || m === URD_MODE) && (m !== URD_MODE || urdBalance > 0)
+    ),
+  ];
+  // While editing, a mode the bill already uses (even an older one like UPI) stays selectable.
+  if (editingSaleId) {
+    for (const p of payments) if (!enabledModes.includes(p.mode)) enabledModes.push(p.mode);
+  }
   const collectingSale = collectingSaleId ? db.sales.find((x) => x.id === collectingSaleId) : undefined;
   const collectUrdBalance = collectingSale?.customer_id
     ? customerUrdBalance(collectingSale.customer_id, db.urd_bills, db.urd_adjustments)
@@ -663,6 +783,15 @@ export const SalesBillingPage: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      {showQuickAdd && (
+        <QuickAddStockModal
+          onClose={() => setShowQuickAdd(false)}
+          onAdded={(stock, product) => {
+            addUnitToCart(stock, product);
+            setShowQuickAdd(false);
+          }}
+        />
+      )}
       {/* Compact POS Sub-Navigation Strip */}
       <div className="no-print flex flex-wrap items-center justify-between gap-3">
         <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl bg-slate-200/80 p-1">
@@ -716,8 +845,14 @@ export const SalesBillingPage: React.FC = () => {
             <span>
               Invoice:{' '}
               <strong className="font-mono-num text-slate-900">
-                {db.shop_settings.invoice_prefix}
-                {db.shop_settings.next_invoice_number}
+                {editingSale ? (
+                  editingSale.invoice_number
+                ) : (
+                  <>
+                    {db.shop_settings.invoice_prefix}
+                    {db.shop_settings.next_invoice_number}
+                  </>
+                )}
               </strong>
             </span>
             <input
@@ -734,6 +869,26 @@ export const SalesBillingPage: React.FC = () => {
       {/* =================== TAB 1: FULL-SCREEN POS BILLING SCREEN =================== */}
       {activeTab === 'pos' && (
         <>
+          {editingSale && !completedBill && (
+            <div className="no-print flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-5 py-3 text-sm">
+              <span className="text-amber-900">
+                <strong>Editing invoice {editingSale.invoice_number}</strong> (Admin). Change the items, customer, date or
+                payments, then save. Removed coins go back to stock; every change is kept in the bill's history.
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const id = editingSale.id;
+                  resetPosForm();
+                  setActiveTab('history');
+                  setViewingSaleId(id);
+                }}
+                className="rounded-lg border border-amber-400 bg-white px-3.5 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                Cancel edit
+              </button>
+            </div>
+          )}
           {completedBill ? (
             <div className="mx-auto max-w-5xl space-y-5">
               <div className="no-print flex flex-col justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50/50 p-6 sm:flex-row sm:items-center">
@@ -946,9 +1101,22 @@ export const SalesBillingPage: React.FC = () => {
                 {/* 2. SCALABLE DROPDOWN SELECTOR: CATEGORY + SEARCHABLE ITEM COMBOBOX + SERIAL DROPDOWN + QUICK SCAN */}
                 <section className="rounded-xl border border-slate-200/90 bg-white p-5 shadow-[0_1px_2px_rgba(15,23,42,0.03)] space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="font-display text-base font-bold text-slate-900">
-                      2. Select Coin / Bar &amp; Certificate Serial
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <h2 className="font-display text-base font-bold text-slate-900">
+                        2. Select Coin / Bar &amp; Certificate Serial
+                      </h2>
+                      {canQuickAdd ? (
+                        <button
+                          type="button"
+                          onClick={() => setShowQuickAdd(true)}
+                          className="text-xs font-semibold text-[#B4780C] hover:underline"
+                        >
+                          + Item not in the list? Add it
+                        </button>
+                      ) : (
+                        <span className="text-xs text-slate-400">Item not in the list? Ask a Manager to add it.</span>
+                      )}
+                    </div>
 
                     {/* Category Filter Segmented Control */}
                     <div className="flex flex-wrap items-center gap-2">
@@ -1580,21 +1748,47 @@ export const SalesBillingPage: React.FC = () => {
                                 </option>
                               ))}
                             </select>
-                            <input
-                              type="number"
-                              min={0}
-                              step="0.01"
-                              placeholder="Amount"
-                              value={row.amount}
-                              onChange={(e) =>
-                                setPayments((prev) =>
-                                  prev.map((p) =>
-                                    p.id === row.id ? { ...p, amount: e.target.value } : p
+                            {idx === payments.length - 1 && !lastRowManual ? (
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                aria-label="Balance amount (automatic)"
+                                title="Balance left after the other rows. Type here to set it yourself."
+                                value={effectivePayments[idx]?.numericAmount || ''}
+                                onChange={(e) => {
+                                  setLastRowManual(true);
+                                  setPayments((prev) => prev.map((p) => (p.id === row.id ? { ...p, amount: e.target.value } : p)));
+                                }}
+                                className="w-28 flex-1 rounded-lg border border-emerald-300 bg-emerald-50/60 px-3 py-2 text-right font-mono-num text-sm outline-none focus:border-[#C88A12]"
+                              />
+                            ) : (
+                              <input
+                                type="number"
+                                min={0}
+                                step="0.01"
+                                placeholder="Amount"
+                                value={row.amount}
+                                onChange={(e) =>
+                                  setPayments((prev) =>
+                                    prev.map((p) =>
+                                      p.id === row.id ? { ...p, amount: e.target.value } : p
+                                    )
                                   )
-                                )
-                              }
-                              className="w-28 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-right font-mono-num text-sm outline-none focus:border-[#C88A12]"
-                            />
+                                }
+                                className="w-28 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-right font-mono-num text-sm outline-none focus:border-[#C88A12]"
+                              />
+                            )}
+                            {idx === payments.length - 1 && lastRowManual && (
+                              <button
+                                type="button"
+                                onClick={() => setLastRowManual(false)}
+                                title="Show the balance automatically"
+                                className="text-xs font-semibold text-[#B4780C] hover:underline"
+                              >
+                                Auto
+                              </button>
+                            )}
                             {row.mode !== 'Cash' && row.mode !== URD_MODE && (
                               <input
                                 type="text"
@@ -1609,9 +1803,14 @@ export const SalesBillingPage: React.FC = () => {
                             {idx > 0 && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setPayments((prev) => prev.filter((p) => p.id !== row.id))
-                                }
+                                onClick={() => {
+                                  setPayments((prev) => {
+                                    const left = prev.filter((p) => p.id !== row.id);
+                                    // Back to one row: the full-amount shortcut takes over again.
+                                    if (left.length === 1 && !editingSaleId) setAutoFillFullPayment(true);
+                                    return left;
+                                  });
+                                }}
                                 className="rounded p-1.5 text-slate-400 hover:bg-slate-100 hover:text-rose-600"
                               >
                                 <X className="h-4 w-4" />
@@ -1620,6 +1819,14 @@ export const SalesBillingPage: React.FC = () => {
                           </div>
                         ))}
                       </div>
+                    )}
+
+                    {payments.length > 1 && Math.abs(splitGap) > 0.005 && (
+                      <p className="rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900">
+                        {splitGap > 0
+                          ? `The payments are ${formatINR(splitGap)} less than the bill total. You can still save; the rest stays as credit (balance due).`
+                          : `The payments are ${formatINR(-splitGap)} more than the bill total. Reduce a row before saving.`}
+                      </p>
                     )}
 
                     <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-sm">
@@ -1662,7 +1869,11 @@ export const SalesBillingPage: React.FC = () => {
                     disabled={cart.length === 0 || savingBill}
                     className="mt-5 w-full rounded-xl bg-[#C88A12] px-5 py-4 text-base font-bold text-white shadow-sm transition-colors hover:bg-[#AE750B] disabled:cursor-not-allowed disabled:opacity-45"
                   >
-                    {savingBill ? 'Saving bill…' : <>Save Invoice &amp; Complete Sale ({formatINR(totals.grandTotal)})</>}
+                    {savingBill
+                      ? 'Saving bill…'
+                      : editingSale
+                        ? <>Save Changes to {editingSale.invoice_number} ({formatINR(totals.grandTotal)})</>
+                        : <>Save Invoice &amp; Complete Sale ({formatINR(totals.grandTotal)})</>}
                   </button>
                 </section>
               </div>
@@ -1684,25 +1895,51 @@ export const SalesBillingPage: React.FC = () => {
                 >
                   ← Back to all invoices
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedReturnSaleId(viewingSale.sale.id);
-                    setViewingSaleId(null);
-                    setActiveTab('returns');
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-                >
-                  <RotateCcw className="h-4 w-4" />
-                  <span>Process Return for this Invoice</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  {canEditBills && (
+                    <button
+                      type="button"
+                      disabled={!!saleEditBlocker(db, viewingSale.sale.id)}
+                      title={saleEditBlocker(db, viewingSale.sale.id) || 'Change this invoice (Admin)'}
+                      onClick={() => startEditSale(viewingSale.sale.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#C88A12] px-4 py-2 text-sm font-semibold text-white hover:bg-[#AE750B] disabled:cursor-not-allowed disabled:opacity-45"
+                    >
+                      <Pencil className="h-4 w-4" />
+                      <span>Edit Invoice</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedReturnSaleId(viewingSale.sale.id);
+                      setViewingSaleId(null);
+                      setActiveTab('returns');
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    <span>Process Return for this Invoice</span>
+                  </button>
+                </div>
               </div>
+              {canEditBills && saleEditBlocker(db, viewingSale.sale.id) && (
+                <p className="no-print rounded-lg border border-slate-200 bg-slate-50 px-4 py-2 text-sm text-slate-600">
+                  {saleEditBlocker(db, viewingSale.sale.id)}
+                </p>
+              )}
               <InvoicePreview
                 sale={viewingSale.sale}
                 items={viewingSale.items}
                 payments={viewingSale.payments}
                 shop={db.shop_settings}
               />
+              <InvoiceAttachmentPanel
+                ownerType="sale"
+                ownerId={viewingSale.sale.id}
+                billNumber={viewingSale.sale.invoice_number}
+                canEdit
+              />
+              {allowed('audit.view') && <BillHistory entityType="sale" entityId={viewingSale.sale.id} />}
             </div>
           ) : (
             <div className="rounded-xl border border-slate-200/90 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
@@ -1801,7 +2038,7 @@ export const SalesBillingPage: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredSales.map((s) => {
+                    {salesPager.pageItems.map((s) => {
                       const itemCount = db.sale_items.filter((i) => i.sale_id === s.id).length;
                       return (
                         <tr key={s.id} className="hover:bg-amber-50/30">
@@ -1877,6 +2114,15 @@ export const SalesBillingPage: React.FC = () => {
                               >
                                 View / Print
                               </button>
+                              {canEditBills && !saleEditBlocker(db, s.id) && (
+                                <button
+                                  type="button"
+                                  onClick={() => startEditSale(s.id)}
+                                  className="text-slate-700 hover:underline"
+                                >
+                                  Edit
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1884,6 +2130,7 @@ export const SalesBillingPage: React.FC = () => {
                     })}
                   </tbody>
                 </table>
+                <Pagination pager={salesPager} className="border-t border-slate-100" />
               </div>
             </div>
           )}
@@ -2101,7 +2348,7 @@ export const SalesBillingPage: React.FC = () => {
                 </p>
               ) : (
                 <div className="mt-4 space-y-3">
-                  {db.returns.map((r) => (
+                  {returnsPager.pageItems.map((r) => (
                     <div
                       key={r.id}
                       className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm"
@@ -2139,6 +2386,7 @@ export const SalesBillingPage: React.FC = () => {
                   ))}
                 </div>
               )}
+              <Pagination pager={returnsPager} />
             </div>
           </div>
         </div>

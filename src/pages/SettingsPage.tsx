@@ -8,6 +8,8 @@ import { formatSerial } from '../lib/serials';
 import { InvoiceFormat, MetalType, PaymentMode, SALE_PAYMENT_MODES, SerialPrefixRule, TaxMode, UserRole } from '../types/database';
 import { formatDateTimeDisplay, formatINR } from '../utils/format';
 import { compressImage } from '../utils/image';
+import { displayLogin } from '../lib/username';
+import { CLEAR_CONFIRM_WORD, ClearDataOptions, DEFAULT_CLEAR_OPTIONS } from '../lib/clearData';
 
 const ALL_PAYMENT_MODES: PaymentMode[] = SALE_PAYMENT_MODES;
 
@@ -157,6 +159,7 @@ export const SettingsPage: React.FC = () => {
     changeUserRole,
     allowed,
     resetSampleData,
+    clearTransactionData,
     restoreBackup,
     isCloudMode,
     notify,
@@ -207,6 +210,28 @@ export const SettingsPage: React.FC = () => {
   const [userError, setUserError] = useState('');
 
   const [confirmReset, setConfirmReset] = useState(false);
+  const [showClear, setShowClear] = useState(false);
+  const [clearOptions, setClearOptions] = useState<ClearDataOptions>(DEFAULT_CLEAR_OPTIONS);
+  const [clearWord, setClearWord] = useState('');
+  const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState('');
+  const openClear = () => {
+    setClearOptions(DEFAULT_CLEAR_OPTIONS);
+    setClearWord('');
+    setClearError('');
+    setShowClear(true);
+  };
+  const handleClear = async () => {
+    setClearing(true);
+    setClearError('');
+    const res = await clearTransactionData(clearOptions);
+    setClearing(false);
+    if (!res.ok) {
+      setClearError(res.error || 'Could not clear data.');
+      return;
+    }
+    setShowClear(false);
+  };
   const [pendingRestore, setPendingRestore] = useState<unknown>(null);
 
   const handleSaveRate = (e: React.FormEvent) => {
@@ -258,7 +283,7 @@ export const SettingsPage: React.FC = () => {
     setUserError('');
     const res = addUser({
       name: newUserName,
-      email: newUserEmail,
+      login: newUserEmail,
       role: newUserRole,
       pin: newUserPin,
     });
@@ -670,7 +695,7 @@ export const SettingsPage: React.FC = () => {
             <thead>
               <tr className="border-b border-[#E7E5E0] bg-[#FAF9F6] text-xs font-medium text-zinc-500">
                 <th className="px-4 py-2.5">Name</th>
-                <th className="px-4 py-2.5">Email</th>
+                <th className="px-4 py-2.5">Username / Email</th>
                 <th className="px-4 py-2.5">Role</th>
                 <th className="px-4 py-2.5">Status</th>
                 {canManageUsers && <th className="px-4 py-2.5 text-right">Action</th>}
@@ -680,7 +705,16 @@ export const SettingsPage: React.FC = () => {
               {db.users.map((u) => (
                 <tr key={u.id}>
                   <td className="px-4 py-2.5 font-medium text-zinc-900">{u.name}</td>
-                  <td className="px-4 py-2.5 text-xs text-zinc-600">{u.email}</td>
+                  <td className="px-4 py-2.5 text-xs text-zinc-600">
+                    {u.username ? (
+                      <>
+                        <span className="font-mono-num font-semibold text-zinc-800">{u.username}</span>
+                        <span className="ml-1.5 text-zinc-400">(username)</span>
+                      </>
+                    ) : (
+                      displayLogin(u.email)
+                    )}
+                  </td>
                   <td className="px-4 py-2.5 text-xs font-medium text-zinc-800">
                     {canManageUsers && u.id !== currentUser?.id && (canManageAdmins || u.role !== 'admin') ? (
                       <select
@@ -736,9 +770,12 @@ export const SettingsPage: React.FC = () => {
               className="rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C]"
             />
             <input
-              type="email"
+              type="text"
               required
-              placeholder="staff@shop.in"
+              autoCapitalize="none"
+              spellCheck={false}
+              placeholder="Username (e.g. ravi) or email"
+              title="A username (letters, digits, . - _) or an email. Usernames are unique across all shops."
               value={newUserEmail}
               onChange={(e) => setNewUserEmail(e.target.value)}
               className="rounded-lg border border-[#E7E5E0] px-3 py-2 text-sm outline-none focus:border-[#9A6B1C]"
@@ -755,7 +792,9 @@ export const SettingsPage: React.FC = () => {
               ))}
             </select>
             {isCloudMode ? (
-              <p className="self-center text-xs text-zinc-500">They create their own password at sign-in using this email.</p>
+              <p className="self-center text-xs text-zinc-500">
+                They set their own password at sign-in ("First time here?") using this username or email.
+              </p>
             ) : (
             <input
               type="text"
@@ -840,6 +879,16 @@ export const SettingsPage: React.FC = () => {
                 />
               </label>
             )}
+            {canReplaceData && (
+              <button
+                type="button"
+                onClick={openClear}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-xs font-medium text-red-800 hover:bg-red-100 whitespace-nowrap"
+              >
+                <Trash2 className="h-4 w-4" />
+                <span>Clear Data &amp; Start Fresh</span>
+              </button>
+            )}
             {/* Sample data is for trying the app in Local Mode only; never offered on the live database. */}
             {canReplaceData && !isCloudMode && (
               <button
@@ -854,6 +903,80 @@ export const SettingsPage: React.FC = () => {
           </div>
         </div>
       </section>
+
+      {showClear && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 px-4" role="dialog" aria-modal="true">
+          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-2xl">
+            <h3 className="font-display text-lg font-bold text-red-800">Clear data and start fresh?</h3>
+            <p className="mt-2 text-sm text-zinc-700">
+              <strong>Deleted for good:</strong> all sales bills, returns, purchases, URD bills, payments, stock units with
+              their movements and transfers, stock and bill photos, and the audit log.
+            </p>
+            <p className="mt-2 text-sm text-zinc-700">
+              <strong>Kept:</strong> customers, users, shop settings and logo, stores, payment modes and serial rules.
+            </p>
+            <div className="mt-4 space-y-2 rounded-lg bg-zinc-50 p-3 text-sm">
+              {(
+                [
+                  ['clearSuppliers', 'Also delete suppliers'],
+                  ['clearProducts', 'Also delete the product catalogue (SKUs and product photos)'],
+                  ['clearRates', 'Also delete gold / silver rate history'],
+                  ['restartNumbers', 'Restart numbering (invoice from 1001; purchase, return and URD from 1)'],
+                ] as [keyof ClearDataOptions, string][]
+              ).map(([key, label]) => (
+                <label key={key} className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    checked={clearOptions[key]}
+                    onChange={(e) => setClearOptions({ ...clearOptions, [key]: e.target.checked })}
+                    className="mt-0.5 accent-[#9A6B1C]"
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-2 text-sm">
+              <span className="text-zinc-600">Recommended first:</span>
+              <button
+                type="button"
+                onClick={handleExportBackup}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E7E5E0] bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50"
+              >
+                <Download className="h-3.5 w-3.5" /> Download backup
+              </button>
+            </div>
+            <label className="mt-4 block text-sm text-zinc-700">
+              Type <strong className="font-mono-num">{CLEAR_CONFIRM_WORD}</strong> to confirm
+              <input
+                type="text"
+                value={clearWord}
+                onChange={(e) => setClearWord(e.target.value)}
+                autoCapitalize="characters"
+                className="mt-1 w-full rounded-lg border border-[#E7E5E0] px-3 py-2 font-mono-num text-sm outline-none focus:border-red-400"
+              />
+            </label>
+            {clearError && <p className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-700">{clearError}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowClear(false)}
+                disabled={clearing}
+                className="rounded-lg border border-[#E7E5E0] px-4 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleClear}
+                disabled={clearing || clearWord.trim().toUpperCase() !== CLEAR_CONFIRM_WORD}
+                className="rounded-lg bg-red-700 px-4 py-2 text-sm font-semibold text-white hover:bg-red-800 disabled:opacity-40"
+              >
+                {clearing ? 'Clearing…' : 'Clear data'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={confirmReset}

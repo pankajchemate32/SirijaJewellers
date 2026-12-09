@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Pagination, usePagination } from '../components/Pagination';
 import { Ban, Coins, Eye, Plus, Printer, Search, Trash2, UserPlus, X } from 'lucide-react';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useStore } from '../context/StoreContext';
@@ -29,7 +30,7 @@ interface LineDraft {
   net_weight: string;
   purity: string;
   rate_per_gram: string;
-  amount: string; // '' = net x rate
+  amount: string; // '' = net x rate x tunch %
 }
 
 const newLine = (rate: number): LineDraft => ({
@@ -37,13 +38,15 @@ const newLine = (rate: number): LineDraft => ({
   description: '',
   gross_weight: '',
   net_weight: '',
-  purity: '22K (916)',
+  purity: '',
   rate_per_gram: rate ? String(rate) : '',
   amount: '',
 });
 
-const lineAmount = (l: LineDraft) =>
-  l.amount.trim() !== '' ? round2(parseFloat(l.amount) || 0) : urdLineAmount(parseFloat(l.net_weight) || 0, parseFloat(l.rate_per_gram) || 0);
+const autoAmount = (l: LineDraft) =>
+  urdLineAmount(parseFloat(l.net_weight) || 0, parseFloat(l.rate_per_gram) || 0, l.purity);
+
+const lineAmount = (l: LineDraft) => (l.amount.trim() !== '' ? round2(parseFloat(l.amount) || 0) : autoAmount(l));
 
 /** URD (old gold) bills: create, list, view / print, and see where each bill's value was used. */
 export const UrdPage: React.FC = () => {
@@ -67,7 +70,8 @@ export const UrdPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [newCust, setNewCust] = useState<{ name: string; mobile: string; address: string } | null>(null);
 
-  const defaultRate = round2(getLatestRate('Gold') * 0.916);
+  // Fine gold (999.9) rate; the tunch % on each line brings it down to the item's purity.
+  const defaultRate = round2(getLatestRate('Gold'));
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -86,6 +90,7 @@ export const UrdPage: React.FC = () => {
       })
       .sort((a, b) => b.bill.urd_date.localeCompare(a.bill.urd_date) || b.bill.created_at.localeCompare(a.bill.created_at));
   }, [db.urd_bills, db.urd_adjustments, query, stateFilter, fromDate, toDate]);
+  const urdPager = usePagination(rows);
 
   const totals = useMemo(() => {
     const active = db.urd_bills.filter((b) => b.status === 'active');
@@ -271,11 +276,17 @@ export const UrdPage: React.FC = () => {
                   <input type="number" min={0} step="0.001" value={l.net_weight} onChange={(e) => set({ net_weight: e.target.value })} className={`${inputCls} font-mono-num`} />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600">Purity</label>
-                  <input value={l.purity} onChange={(e) => set({ purity: e.target.value })} className={inputCls} />
+                  <label className="block text-xs font-semibold text-slate-600">Tunch / purity (%)</label>
+                  <input
+                    value={l.purity}
+                    onChange={(e) => set({ purity: e.target.value })}
+                    placeholder="e.g. 91.6"
+                    title="Fine gold %, from the tunch test. 916 or 22K also work."
+                    className={`${inputCls} font-mono-num`}
+                  />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-600">Rate / g (₹) *</label>
+                  <label className="block text-xs font-semibold text-slate-600">Fine rate / g (₹) *</label>
                   <input type="number" min={0} step="0.01" value={l.rate_per_gram} onChange={(e) => set({ rate_per_gram: e.target.value })} className={`${inputCls} font-mono-num`} />
                 </div>
                 <div>
@@ -284,12 +295,20 @@ export const UrdPage: React.FC = () => {
                     type="number"
                     min={0}
                     step="0.01"
-                    value={l.amount}
-                    placeholder={String(urdLineAmount(parseFloat(l.net_weight) || 0, parseFloat(l.rate_per_gram) || 0) || '')}
-                    onChange={(e) => set({ amount: e.target.value })}
-                    title="Leave blank for net weight x rate"
+                    value={l.amount !== '' ? l.amount : autoAmount(l) || ''}
+                    onChange={(e) => set({ amount: e.target.value === String(autoAmount(l)) ? '' : e.target.value })}
+                    title="Net weight x rate x tunch %. Type a figure to change it; clear it to go back to the calculation."
                     className={`${inputCls} font-mono-num`}
                   />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    {l.amount !== '' ? (
+                      <button type="button" onClick={() => set({ amount: '' })} className="font-semibold text-[#B4780C] hover:underline">
+                        Use calculated
+                      </button>
+                    ) : (
+                      'Net wt × rate × tunch %'
+                    )}
+                  </p>
                 </div>
                 <div className="flex items-end justify-end">
                   {lines.length > 1 && (
@@ -399,7 +418,7 @@ export const UrdPage: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                rows.map(({ bill, state, used }) => (
+                urdPager.pageItems.map(({ bill, state, used }) => (
                   <tr key={bill.id} className="hover:bg-amber-50/30">
                     <td className="px-5 py-3.5">
                       <div className="font-mono-num font-semibold text-slate-900">{bill.urd_number}</div>
@@ -425,6 +444,7 @@ export const UrdPage: React.FC = () => {
               )}
             </tbody>
           </table>
+          <Pagination pager={urdPager} className="border-t border-slate-100" />
         </div>
       </div>
 
@@ -519,11 +539,6 @@ const UrdBillView: React.FC<{ bill: UrdBill; onClose: () => void; onCancel?: () 
               <div>{bill.customer_mobile}</div>
               {customer?.address && <div>{customer.address}</div>}
               {customer?.pan && <div>PAN {customer.pan}</div>}
-            </div>
-            <div className="text-right">
-              <div className="font-semibold uppercase tracking-wide text-slate-500">Prepared by</div>
-              <div className="mt-1">{bill.created_by}</div>
-              <div>{formatDateTimeDisplay(bill.created_at)}</div>
             </div>
           </div>
 

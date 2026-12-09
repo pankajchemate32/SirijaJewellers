@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Loader2, Lock, ShieldCheck, UserCheck } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS } from '../lib/permissions';
+import { displayLogin } from '../lib/username';
 
 const inputCls =
   'mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3.5 py-3 text-base text-slate-900 outline-none transition-colors focus:border-[#B7801A] focus:ring-2 focus:ring-amber-100';
@@ -39,7 +40,7 @@ const ErrorBox: React.FC<{ text: string }> = ({ text }) =>
 
 /** Cloud Mode: Supabase email + password sign in. Shops are created by the Super Admin. */
 const CloudLogin: React.FC = () => {
-  const { cloudStatus, cloudEmail, cloudSignIn, cloudSignUp, logout } = useStore();
+  const { cloudStatus, cloudEmail, cloudSignIn, cloudSignUp, logout, syncState } = useStore();
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -63,9 +64,28 @@ const CloudLogin: React.FC = () => {
       <Shell>
         <Brand subtitle="This shop's account is not active." />
         <p className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-3 text-sm text-amber-900">
-          Access for <strong>{cloudEmail}</strong> is paused because the shop account has been deactivated. Please contact your software provider.
+          Access for <strong>{displayLogin(cloudEmail)}</strong> is paused because the shop account has been deactivated. Please contact your software provider.
         </p>
         <button type="button" onClick={logout} className={`${primaryBtn} mt-5`}>Sign out</button>
+      </Shell>
+    );
+  }
+
+  if (cloudStatus === 'load_error') {
+    return (
+      <Shell>
+        <Brand subtitle={`Signed in as ${displayLogin(cloudEmail)}, but your shop's data could not be loaded.`} />
+        <ErrorBox text={syncState.error || 'Could not load data from the database.'} />
+        <div className="mt-5 grid grid-cols-2 gap-3">
+          <button type="button" onClick={() => window.location.reload()} className={primaryBtn}>Try again</button>
+          <button
+            type="button"
+            onClick={logout}
+            className="inline-flex w-full items-center justify-center rounded-lg border border-slate-300 px-4 py-3 text-base font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Sign out
+          </button>
+        </div>
       </Shell>
     );
   }
@@ -73,9 +93,9 @@ const CloudLogin: React.FC = () => {
   if (cloudStatus === 'no_access') {
     return (
       <Shell>
-        <Brand subtitle="You are signed in, but this email has not been added to the shop yet." />
+        <Brand subtitle="You are signed in, but this login has not been added to the shop yet (or is inactive)." />
         <p className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-3 text-sm text-amber-900">
-          Ask your shop's Admin to add <strong>{cloudEmail}</strong> under Settings → Users, then sign in again.
+          Ask your shop's Admin to add <strong>{displayLogin(cloudEmail)}</strong> under Settings → Users, then sign in again.
         </p>
         <button type="button" onClick={logout} className={`${primaryBtn} mt-5`}>Sign out</button>
       </Shell>
@@ -84,7 +104,7 @@ const CloudLogin: React.FC = () => {
 
   return (
     <Shell>
-      <Brand subtitle={mode === 'signin' ? 'Sign in to continue.' : 'Set your password. Use the email your Admin added for you.'} />
+      <Brand subtitle={mode === 'signin' ? 'Sign in to continue.' : 'Set your password. Use the username or email your Admin added for you.'} />
       <form
         className="space-y-4"
         onSubmit={async (e) => {
@@ -102,8 +122,18 @@ const CloudLogin: React.FC = () => {
         }}
       >
         <div>
-          <label className="block text-sm font-medium text-slate-700" htmlFor="login-email">Email</label>
-          <input id="login-email" type="email" required autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} />
+          <label className="block text-sm font-medium text-slate-700" htmlFor="login-email">Username or email</label>
+          <input
+            id="login-email"
+            type="text"
+            required
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className={inputCls}
+          />
         </div>
         <div>
           <label className="block text-sm font-medium text-slate-700" htmlFor="login-password">Password</label>
@@ -148,7 +178,7 @@ const LocalLogin: React.FC = () => {
 
   return (
     <Shell>
-      <Brand subtitle="Sign in with your email and PIN." name={db.shop_settings.shop_name} logo={db.shop_settings.logo_data_url} />
+      <Brand subtitle="Sign in with your username or email, and PIN." name={db.shop_settings.shop_name} logo={db.shop_settings.logo_data_url} />
       <form
         className="space-y-4"
         onSubmit={(e) => {
@@ -159,8 +189,18 @@ const LocalLogin: React.FC = () => {
         }}
       >
         <div>
-          <label className="block text-sm font-medium text-slate-700" htmlFor="login-email">Email</label>
-          <input id="login-email" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} className={inputCls} />
+          <label className="block text-sm font-medium text-slate-700" htmlFor="login-email">Username or email</label>
+          <input
+            id="login-email"
+            type="text"
+            required
+            autoComplete="username"
+            autoCapitalize="none"
+            spellCheck={false}
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className={inputCls}
+          />
         </div>
         <div>
           <label className="block text-sm font-medium text-slate-700" htmlFor="login-pin">PIN</label>

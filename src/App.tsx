@@ -5,6 +5,7 @@ import { LoginScreen } from './components/LoginScreen';
 import { PhotoProvider } from './context/PhotoContext';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { canOpen, homeSection, NAV_ORDER } from './lib/permissions';
+import { AuditLogPage } from './pages/AuditLogPage';
 import { CustomersPage } from './pages/CustomersPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { InventoryPage } from './pages/InventoryPage';
@@ -43,6 +44,16 @@ const ForbiddenPage: React.FC<{ onHome: () => void }> = ({ onHome }) => (
 const AppShell: React.FC = () => {
   const { currentUser, isSuperAdmin } = useStore();
   const [hashSection, setHashSection] = useState<NavSection | null>(sectionFromHash);
+  // Pages opened so far in this login. They stay mounted (only hidden) so a
+  // half-filled bill or form is still there when you come back to it.
+  const [visited, setVisited] = useState<Set<NavSection>>(() => new Set());
+  const userId = currentUser?.id ?? null;
+  const [visitedFor, setVisitedFor] = useState<string | null>(userId);
+  if (visitedFor !== userId) {
+    // A different login on this counter starts with fresh pages: nothing carries over.
+    setVisitedFor(userId);
+    setVisited(new Set());
+  }
 
   useEffect(() => {
     const onHash = () => setHashSection(sectionFromHash());
@@ -60,24 +71,33 @@ const AppShell: React.FC = () => {
     window.location.hash = `/${section}`;
     setHashSection(section);
   };
+  if (canOpen(role, activeSection) && !visited.has(activeSection)) {
+    setVisited((v) => new Set(v).add(activeSection));
+  }
+
+  const pages: [NavSection, () => React.ReactNode][] = [
+    ['dashboard', () => <DashboardPage onNavigate={navigate} />],
+    ['sales', () => <SalesBillingPage />],
+    ['urd', () => <UrdPage />],
+    ['purchases', () => <PurchasesPage />],
+    ['inventory', () => <InventoryPage />],
+    ['customers', () => <CustomersPage />],
+    ['suppliers', () => <SuppliersPage />],
+    ['masters', () => <MastersPage />],
+    ['reports', () => <ReportsPage />],
+    ['audit', () => <AuditLogPage />],
+    ['settings', () => <SettingsPage />],
+  ];
 
   return (
     <Layout activeSection={activeSection} onNavigate={navigate}>
-      {!canOpen(role, activeSection) ? (
-        <ForbiddenPage onHome={() => navigate(home)} />
-      ) : (
-        <>
-          {activeSection === 'dashboard' && <DashboardPage onNavigate={navigate} />}
-          {activeSection === 'sales' && <SalesBillingPage />}
-          {activeSection === 'urd' && <UrdPage />}
-          {activeSection === 'purchases' && <PurchasesPage />}
-          {activeSection === 'inventory' && <InventoryPage />}
-          {activeSection === 'customers' && <CustomersPage />}
-          {activeSection === 'suppliers' && <SuppliersPage />}
-          {activeSection === 'masters' && <MastersPage />}
-          {activeSection === 'reports' && <ReportsPage />}
-          {activeSection === 'settings' && <SettingsPage />}
-        </>
+      {!canOpen(role, activeSection) && <ForbiddenPage onHome={() => navigate(home)} />}
+      {pages.map(([section, render]) =>
+        (visited.has(section) || section === activeSection) && canOpen(role, section) ? (
+          <div key={section} style={section === activeSection ? undefined : { display: 'none' }}>
+            {render()}
+          </div>
+        ) : null
       )}
     </Layout>
   );

@@ -49,7 +49,10 @@ export interface Tenant {
 export interface User {
   id: string;
   name: string;
+  /** Login email. For a username user this is the hidden address <username>@<domain> (see lib/username). */
   email: string;
+  /** Set for users who log in with a username instead of an email. Unique across all shops. */
+  username?: string;
   role: UserRole;
   pin: string;
   active: boolean;
@@ -415,6 +418,8 @@ export interface DatabaseState {
   urd_adjustments: UrdAdjustment[];
   serial_prefix_rules: SerialPrefixRule[];
   serial_counters: SerialCounter[];
+  /** Bill change history (Admin only; empty for other roles). */
+  audit_logs: AuditLog[];
   next_stock_seq: number;
   next_urd_seq: number;
   next_purchase_seq: number;
@@ -431,6 +436,7 @@ export type NavSection =
   | 'suppliers'
   | 'masters'
   | 'reports'
+  | 'audit'
   | 'settings';
 
 /**
@@ -449,6 +455,46 @@ export interface ItemPhoto {
   owner_type: PhotoOwnerType;
   owner_id: string;
   data_url: string; // compressed WebP (or JPEG fallback), base64 data URL
+  mime_type: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type AuditEntityType = 'sale' | 'purchase' | 'urd';
+export type AuditAction = 'create' | 'edit' | 'delete' | 'cancel' | 'reverse' | 'payment' | 'attachment';
+
+/** One field (or bill line) that changed: before/after values as shown to people. */
+export interface AuditChange {
+  field: string;
+  before: string | number | boolean | null;
+  after: string | number | boolean | null;
+}
+
+/** Who changed which bill, when and how (append-only). */
+export interface AuditLog {
+  id: string;
+  entity_type: AuditEntityType;
+  entity_id: string;
+  entity_number: string;
+  action: AuditAction;
+  summary: string;
+  changes: AuditChange[];
+  user_name: string;
+  created_at: string;
+}
+
+export type AttachmentOwnerType = 'sale' | 'purchase';
+
+/** Optional photo of a bill (e.g. a card machine slip). Loaded on demand, not with the main data. */
+export interface InvoiceAttachment {
+  id: string; // `${owner_type}:${owner_id}`
+  owner_type: AttachmentOwnerType;
+  owner_id: string;
+  data_url: string;
   mime_type: string;
   width: number;
   height: number;
