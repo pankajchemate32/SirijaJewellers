@@ -298,109 +298,145 @@ function generateThermalInvoicePdf(
   photos: InvoicePdfPhotos = new Map(),
   logo?: PdfImage
 ): void {
-  const THERMAL_PHOTO = 12; // mm
-  const photoCount = items.filter((i) => photos.has(i.id)).length;
-  const custAddress = (sale.customer_address || '').replace(/\s*\n\s*/g, ', ');
-  // Room for the customer's address (about 45 characters per line) and GSTIN.
-  const custExtraMm = (custAddress ? Math.ceil(custAddress.length / 40) * 3.5 + 2 : 0) + (customerTaxIdLine(sale) ? 3.5 : 0);
-  const heightMm = Math.max(150, (logo ? 14 : 0) + 115 + items.length * 18 + photoCount * 4 + payments.length * 6 + custExtraMm);
+  // Lay the receipt out once on a scratch page to measure its height, then
+  // draw it for real on a page cut to fit, so larger text never runs off.
+  const scratch = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [80, 2000] });
+  const heightMm = Math.max(120, drawThermalReceipt(scratch, sale, items, payments, shop, photos, logo) + 6);
   const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: [80, heightMm] });
+  drawThermalReceipt(doc, sale, items, payments, shop, photos, logo);
+  doc.save(`${sale.invoice_number}_Thermal80mm.pdf`);
+}
+
+/**
+ * Thermal printers render thin strokes faintly, so the receipt uses bold
+ * Helvetica in solid black at 8.5pt or more for every line, including
+ * addresses. Returns the y position (mm) after the last line.
+ */
+function drawThermalReceipt(
+  doc: jsPDF,
+  sale: Sale,
+  items: SaleItem[],
+  payments: Payment[],
+  shop: ShopSettings,
+  photos: InvoicePdfPhotos,
+  logo?: PdfImage
+): number {
+  const THERMAL_PHOTO = 13; // mm
+  const LEFT = 4;
+  const RIGHT = 76;
+  const WIDTH = RIGHT - LEFT;
   const center = 40;
+  // Line height in mm for a given font size in pt (1pt = 0.3528mm), with spacing.
+  const lh = (pt: number) => pt * 0.3528 * 1.3;
+  const font = (pt: number, style: 'bold' | 'normal' = 'bold') => {
+    doc.setFont('helvetica', style);
+    doc.setFontSize(pt);
+  };
+  const rule = () => {
+    doc.line(LEFT, y, RIGHT, y);
+    y += 4.5;
+  };
+
+  doc.setTextColor(0, 0, 0);
+  doc.setDrawColor(0, 0, 0);
+  doc.setLineWidth(0.35);
+
   let y = 8;
   if (logo) {
-    const ratio = Math.min(12 / logo.width, 12 / logo.height);
+    const ratio = Math.min(14 / logo.width, 14 / logo.height);
     const w = logo.width * ratio;
     const h = logo.height * ratio;
     doc.addImage(logo.dataUrl, 'JPEG', center - w / 2, 4, w, h, undefined, 'FAST');
-    y = 4 + h + 4;
+    y = 4 + h + 5;
   }
 
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10.5);
-  doc.text(shop.shop_name, center, y, { align: 'center' });
-  y += 4.5;
+  font(14);
+  const nameLines = doc.splitTextToSize(shop.shop_name, WIDTH) as string[];
+  doc.text(nameLines, center, y, { align: 'center' });
+  y += nameLines.length * lh(14) + 0.5;
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
-  const addr = doc.splitTextToSize(shop.address || '', 70);
-  doc.text(addr, center, y, { align: 'center' });
-  y += addr.length * 3.5;
-
+  font(9.5);
+  const addr = doc.splitTextToSize(shop.address || '', WIDTH) as string[];
+  if (addr.length && addr[0]) {
+    doc.text(addr, center, y, { align: 'center' });
+    y += addr.length * lh(9.5);
+  }
   if (shop.phone) {
     doc.text(`Ph: ${shop.phone}`, center, y, { align: 'center' });
-    y += 3.5;
+    y += lh(9.5);
   }
   if (shop.gstin) {
     doc.text(`GSTIN: ${shop.gstin}`, center, y, { align: 'center' });
-    y += 4;
+    y += lh(9.5);
   }
 
-  doc.setDrawColor(160, 160, 160);
-  doc.line(4, y, 76, y);
-  y += 4.5;
+  y -= 1;
+  rule();
 
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8.5);
+  font(11);
   doc.text('TAX INVOICE', center, y, { align: 'center' });
-  y += 4.5;
+  y += lh(11) + 0.5;
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7.5);
-  doc.text(`Inv: ${sale.invoice_number}`, 5, y);
-  doc.text(formatDateDisplay(sale.sale_date), 75, y, { align: 'right' });
-  y += 4;
-  doc.text(`Cust: ${sale.customer_name}`, 5, y);
-  y += 3.5;
+  font(9.5);
+  doc.text(`Inv: ${sale.invoice_number}`, LEFT, y);
+  doc.text(formatDateDisplay(sale.sale_date), RIGHT, y, { align: 'right' });
+  y += lh(9.5);
+  const custNameLines = doc.splitTextToSize(`Cust: ${sale.customer_name}`, WIDTH) as string[];
+  doc.text(custNameLines, LEFT, y);
+  y += custNameLines.length * lh(9.5);
   if (sale.customer_mobile) {
-    doc.text(`Mob: ${sale.customer_mobile}`, 5, y);
-    y += 3.5;
+    doc.text(`Mob: ${sale.customer_mobile}`, LEFT, y);
+    y += lh(9.5);
   }
+  const custAddress = (sale.customer_address || '').replace(/\s*,?\s*\n\s*/g, ', ');
   if (custAddress) {
-    const custAddrLines = doc.splitTextToSize(`Addr: ${custAddress}`, 70) as string[];
-    doc.text(custAddrLines, 5, y);
-    y += custAddrLines.length * 3.2 + 0.3;
+    const custAddrLines = doc.splitTextToSize(`Addr: ${custAddress}`, WIDTH) as string[];
+    doc.text(custAddrLines, LEFT, y);
+    y += custAddrLines.length * lh(9.5);
   }
   const custTaxIdLine = customerTaxIdLine(sale);
   if (custTaxIdLine) {
-    doc.text(custTaxIdLine, 5, y);
-    y += 3.5;
+    doc.text(custTaxIdLine, LEFT, y);
+    y += lh(9.5);
   }
 
-  doc.line(4, y, 76, y);
-  y += 4;
+  y -= 1;
+  rule();
 
   items.forEach((item) => {
     const img = photos.get(item.id);
     const startY = y;
-    const textX = img ? 5 + THERMAL_PHOTO + 2 : 5;
-    if (img) drawFitted(doc, img, 5, startY - 2.6, THERMAL_PHOTO, THERMAL_PHOTO);
+    const textX = img ? LEFT + THERMAL_PHOTO + 2 : LEFT;
+    if (img) drawFitted(doc, img, LEFT, startY - 3, THERMAL_PHOTO, THERMAL_PHOTO);
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.5);
-    const titleLines = doc.splitTextToSize(item.product_name, 75 - textX);
+    font(10.5);
+    const titleLines = doc.splitTextToSize(item.product_name, RIGHT - textX) as string[];
     doc.text(titleLines, textX, y);
-    y += titleLines.length * 3.5;
+    y += titleLines.length * lh(10.5);
 
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    const certLines = doc.splitTextToSize(`Cert: ${item.serial_number}  (${item.weight_grams}g ${item.purity})`, 75 - textX);
+    font(9);
+    const certLines = doc.splitTextToSize(
+      `Cert: ${item.serial_number}  (${item.weight_grams}g ${item.purity})`,
+      RIGHT - textX
+    ) as string[];
     doc.text(certLines, textX, y);
-    y += certLines.length * 3.5;
+    y += certLines.length * lh(9);
     doc.text(`Rate ${item.rate_per_gram}/g + Mk ${item.making_charges}`, textX, y);
-    doc.text(fmtRs(item.line_total), 75, y, { align: 'right' });
-    y += 4.5;
-    if (img) y = Math.max(y, startY - 2.6 + THERMAL_PHOTO + 2);
+    font(10);
+    doc.text(fmtRs(item.line_total), RIGHT, y, { align: 'right' });
+    y += lh(10) + 1.5;
+    if (img) y = Math.max(y, startY - 3 + THERMAL_PHOTO + 3);
   });
 
-  doc.line(4, y, 76, y);
-  y += 4;
+  y -= 1;
+  rule();
 
-  const row = (l: string, v: string, bold = false) => {
-    doc.setFont('helvetica', bold ? 'bold' : 'normal');
-    doc.setFontSize(bold ? 8.5 : 7.5);
-    doc.text(l, 5, y);
-    doc.text(v, 75, y, { align: 'right' });
-    y += bold ? 4.8 : 3.8;
+  const row = (l: string, v: string, big = false) => {
+    const pt = big ? 11.5 : 9.5;
+    font(pt);
+    doc.text(l, LEFT, y);
+    doc.text(v, RIGHT, y, { align: 'right' });
+    y += lh(pt) + (big ? 0.8 : 0.3);
   };
 
   row('Taxable Value', fmtRs(sale.taxable_amount));
@@ -417,21 +453,21 @@ function generateThermalInvoicePdf(
   }
 
   if (payments.length > 0) {
-    y += 1.5;
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.text(`Paid via: ${payments.map((p) => `${p.mode} (${fmtRs(p.amount)})`).join(', ')}`, 5, y, {
-      maxWidth: 70,
-    });
-    y += 6;
+    y += 1;
+    font(9);
+    const paidLines = doc.splitTextToSize(
+      `Paid via: ${payments.map((p) => `${p.mode} (${fmtRs(p.amount)})`).join(', ')}`,
+      WIDTH
+    ) as string[];
+    doc.text(paidLines, LEFT, y);
+    y += paidLines.length * lh(9);
   }
 
-  doc.line(4, y, 76, y);
-  y += 4.5;
-  doc.setFontSize(7);
+  y -= 1;
+  rule();
+  font(9.5);
   doc.text('Thank you for your business!', center, y, { align: 'center' });
-
-  doc.save(`${sale.invoice_number}_Thermal80mm.pdf`);
+  return y + lh(9.5);
 }
 
 export function exportReportToPdf(

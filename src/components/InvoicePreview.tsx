@@ -338,33 +338,33 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
         </div>
       ) : (
         /* Compact Thermal 80mm Receipt Preview */
-        <div className="mx-auto w-full max-w-[320px] rounded-xl border border-[#E7E5E0] bg-white p-5 font-mono-num text-xs text-zinc-900">
+        <div className="mx-auto w-full max-w-[320px] rounded-xl border border-[#E7E5E0] bg-white p-5 font-mono-num text-[13px] font-semibold leading-snug text-black print:max-w-[76mm] print:border-0 print:p-0">
           <div className="text-center">
             {shop.logo_data_url && <img src={shop.logo_data_url} alt="" className="mx-auto mb-1 h-10 w-10 object-contain" />}
-            <div className="text-sm font-bold">{shop.shop_name}</div>
-            <div className="mt-0.5 text-[11px] leading-snug text-zinc-600">{shop.address}</div>
-            {shop.phone && <div className="text-[11px] text-zinc-600">Ph: {shop.phone}</div>}
-            {shop.gstin && <div className="text-[11px] font-medium">GSTIN: {shop.gstin}</div>}
+            <div className="text-lg font-bold">{shop.shop_name}</div>
+            <div className="mt-0.5 text-[13px] font-semibold leading-snug">{shop.address}</div>
+            {shop.phone && <div className="text-[13px]">Ph: {shop.phone}</div>}
+            {shop.gstin && <div className="text-[13px] font-bold">GSTIN: {shop.gstin}</div>}
           </div>
 
-          <div className="my-3 border-t border-dashed border-zinc-300" />
-          <div className="text-center font-bold">TAX INVOICE</div>
-          <div className="mt-1 flex justify-between text-[11px]">
+          <div className="my-3 border-t border-dashed border-black" />
+          <div className="text-center text-sm font-bold">TAX INVOICE</div>
+          <div className="mt-1 flex justify-between text-[13px]">
             <span>{sale.invoice_number}</span>
             <span>{formatDateDisplay(sale.sale_date)}</span>
           </div>
-          <div className="mt-0.5 text-[11px]">Cust: {sale.customer_name}</div>
-          {sale.customer_mobile && <div className="text-[11px]">Mob: {sale.customer_mobile}</div>}
+          <div className="mt-0.5 text-[13px]">Cust: {sale.customer_name}</div>
+          {sale.customer_mobile && <div className="text-[13px]">Mob: {sale.customer_mobile}</div>}
           {sale.customer_address && (
-            <div className="whitespace-pre-line text-[11px] leading-snug">Addr: {sale.customer_address}</div>
+            <div className="whitespace-pre-line text-[13px] leading-snug">Addr: {sale.customer_address}</div>
           )}
           {sale.customer_gstin ? (
-            <div className="text-[11px]">GSTIN: {sale.customer_gstin}</div>
+            <div className="text-[13px]">GSTIN: {sale.customer_gstin}</div>
           ) : (
-            sale.customer_pan && <div className="text-[11px]">PAN: {sale.customer_pan}</div>
+            sale.customer_pan && <div className="text-[13px]">PAN: {sale.customer_pan}</div>
           )}
 
-          <div className="my-3 border-t border-dashed border-zinc-300" />
+          <div className="my-3 border-t border-dashed border-black" />
           <div className="space-y-2.5">
             {items.map((item) => (
               <div key={item.id} className="flex gap-2">
@@ -376,23 +376,23 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
                   />
                 )}
                 <div className="min-w-0 flex-1">
-                <div className="font-semibold">{item.product_name}</div>
-                <div className="text-[11px] text-zinc-600">
+                <div className="text-sm font-bold">{item.product_name}</div>
+                <div className="text-[12px]">
                   Cert: {item.serial_number} ({item.weight_grams}g {item.purity})
                 </div>
-                <div className="flex justify-between text-[11px]">
+                <div className="flex justify-between text-[13px]">
                   <span>
                     {item.rate_per_gram}/g + Mk {item.making_charges}
                   </span>
-                  <span className="font-semibold">{formatINR(item.line_total)}</span>
+                  <span className="font-bold">{formatINR(item.line_total)}</span>
                 </div>
                 </div>
               </div>
             ))}
           </div>
 
-          <div className="my-3 border-t border-dashed border-zinc-300" />
-          <div className="space-y-1 text-[11px]">
+          <div className="my-3 border-t border-dashed border-black" />
+          <div className="space-y-1 text-[13px]">
             <div className="flex justify-between">
               <span>Taxable</span>
               <span>{formatINR(sale.taxable_amount)}</span>
@@ -414,7 +414,7 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
                 </div>
               </>
             )}
-            <div className="flex justify-between border-t border-dashed border-zinc-300 pt-1.5 text-xs font-bold">
+            <div className="flex justify-between border-t border-dashed border-black pt-1.5 text-[15px] font-bold">
               <span>GRAND TOTAL</span>
               <span>{formatINR(sale.grand_total)}</span>
             </div>
@@ -423,14 +423,14 @@ export const InvoicePreview: React.FC<InvoicePreviewProps> = ({
               <span>{formatINR(sale.amount_received)}</span>
             </div>
             {sale.balance_due > 0 && (
-              <div className="flex justify-between font-semibold text-amber-700">
+              <div className="flex justify-between font-bold">
                 <span>Balance Due</span>
                 <span>{formatINR(sale.balance_due)}</span>
               </div>
             )}
           </div>
-          <div className="my-3 border-t border-dashed border-zinc-300" />
-          <div className="text-center text-[11px] text-zinc-500">Thank you for your visit</div>
+          <div className="my-3 border-t border-dashed border-black" />
+          <div className="text-center text-[13px]">Thank you for your visit</div>
         </div>
       )}
     </div>
